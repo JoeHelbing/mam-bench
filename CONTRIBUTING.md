@@ -29,8 +29,8 @@ uv run --no-sync python -m unittest discover -s tests -v
 uv run --no-sync ruff check src tests main.py
 uv run --no-sync ruff format --check src tests main.py
 
-# Run strict type checking against the project environment; requires Node.js/npm.
-uv run --no-sync pyright
+# Run type checking against the project environment.
+uv run --no-sync ty check
 
 # Check the patch for whitespace errors.
 git diff --check

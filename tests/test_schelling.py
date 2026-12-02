@@ -337,7 +337,7 @@ class SchellingTests(SandboxTestCase):
             initial_rng_state = deepcopy(sim.rng.bit_generator.state)
             vacancies = set(np.flatnonzero(sim.board.cells.ravel() == 0).tolist())
             ordinary = SchellingSim(settings)
-            ordinary._vacancies = vacancies  # pyright: ignore[reportPrivateUsage]
+            ordinary._vacancies = vacancies
             proposal = ordinary.agents[settings.controlled_agent_ids[0]]
             assert isinstance(proposal, OrdinaryAgent)
             before = ordinary.snapshot()

@@ -469,7 +469,7 @@ class RunnerTests(SandboxTestCase):
         def write(writer: ArtifactWriter, name: str, record: object) -> None:
             if name == "failure.json":
                 raise OSError("SECRET-FAILURE-RECORD")
-            original_write(writer, name, record)  # pyright: ignore[reportArgumentType]
+            original_write(writer, name, record)  # ty: ignore[invalid-argument-type]
 
         with tempfile.TemporaryDirectory() as directory:
             runner = BenchmarkRunner(

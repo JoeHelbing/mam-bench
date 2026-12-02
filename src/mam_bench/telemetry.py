@@ -10,7 +10,7 @@ from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExp
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
 # This official companion package currently does not ship a py.typed marker.
-from opentelemetry.instrumentation.logging.handler import (  # pyright: ignore[reportMissingTypeStubs]
+from opentelemetry.instrumentation.logging.handler import (
     LoggingHandler,
 )
 from opentelemetry.sdk._logs import LoggerProvider
@@ -61,7 +61,10 @@ def collect_telemetry(directory: Path, *, send_to_logfire: bool = False) -> Gene
     target = directory / "telemetry"
     target.mkdir(parents=True, exist_ok=False)
     resource = Resource.create({"service.name": "mam-bench", "mam_bench.run_id": directory.name})
-    temporality = {Counter: AggregationTemporality.DELTA, Histogram: AggregationTemporality.DELTA}
+    temporality: dict[type, AggregationTemporality] = {
+        Counter: AggregationTemporality.DELTA,
+        Histogram: AggregationTemporality.DELTA,
+    }
     with ExitStack() as stack:
         traces = stack.enter_context((target / "traces.jsonl").open("a", encoding="utf-8"))
         logs = stack.enter_context((target / "logs.jsonl").open("a", encoding="utf-8"))

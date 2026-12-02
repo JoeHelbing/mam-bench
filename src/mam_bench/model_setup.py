@@ -80,7 +80,7 @@ class ResolvedModelSetup:
 
 async def _fetch_endpoints(model: str) -> tuple[EndpointResponse, AdvertisedReasoning | None]:
     """Endpoint limits plus the model's advertised reasoning options, if any."""
-    connection = OpenRouterSettings()  # pyright: ignore[reportCallIssue]
+    connection = OpenRouterSettings()
     async with AsyncOpenAI(
         base_url=connection.base_url,
         api_key=connection.api_key.get_secret_value(),

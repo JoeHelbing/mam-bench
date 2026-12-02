@@ -206,7 +206,7 @@ def create_model(selection: ModelSelection) -> Model:
         )
     else:
         assert selection.provider is not None
-        settings = OpenRouterSettings()  # pyright: ignore[reportCallIssue]
+        settings = OpenRouterSettings()
         if selection.model.startswith("openai/"):
             profile["json_schema_transformer"] = OpenAIFixedArrayTransformer
         if selection.required_tool_choice_supported is False:

@@ -38,7 +38,7 @@ def modal_filesystem_error_workaround() -> None:
     from modal import exception
 
     if not hasattr(exception, "FilesystemExecutionError"):
-        exception.FilesystemExecutionError = (  # pyright: ignore[reportAttributeAccessIssue]
+        exception.FilesystemExecutionError = (  # ty: ignore[missing-attribute]
             exception.ExecutionError
         )
 

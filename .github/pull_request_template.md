@@ -45,7 +45,7 @@ Do not include credentials, private model conversations, or paid-provider logs. 
 - [ ] Full offline unittest suite
 - [ ] Ruff lint
 - [ ] Ruff format check
-- [ ] Strict Pyright
+- [ ] ty type check
 - [ ] git diff --check
 
 Results, checks not run, and remaining limitations:

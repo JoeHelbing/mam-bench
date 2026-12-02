@@ -34,14 +34,16 @@ target-version = "py314"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ANN"]
 
-[tool.pyright]
+[tool.ty.src]
 include = ["src", "tests", "main.py"]
-pythonVersion = "3.14"
-typeCheckingMode = "strict"
+
+[tool.ty.terminal]
+# Strict Pyright failed on warnings; keep that bar.
+error-on-warning = true
 
 [dependency-groups]
 dev = [
     "ipykernel>=7.3.0",
-    "pyright>=1.1.414",
     "ruff>=0.17.3",
+    "ty>=0.0.109",
 ]

@@ -627,9 +627,9 @@ class CivilViolenceTests(SandboxTestCase):
         for role in ("citizen", "police"):
             sim = CivilViolenceSim(civil(controlled_role=role, police_density=0.25))
             if role == "citizen":
-                sim._begin_citizen_phase()  # pyright: ignore[reportPrivateUsage]
+                sim._begin_citizen_phase()
             else:
-                sim._begin_police_phase()  # pyright: ignore[reportPrivateUsage]
+                sim._begin_police_phase()
                 for citizen in sim.citizens.values():
                     citizen.active = True
             identity = sim.replacement_ids[0]

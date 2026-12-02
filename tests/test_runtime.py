@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from contextlib import chdir
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import httpx2 as httpx
@@ -360,7 +360,7 @@ class ModelProviderTests(SandboxTestCase):
                 model = create_model(selected)
                 client = cast(
                     AsyncOpenAI | AsyncAnthropic,
-                    model.client,  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+                    model.client,  # ty: ignore[missing-attribute]
                 )
                 self.addAsyncCleanup(client.close)
                 self.assertEqual(client.max_retries, PROVIDER_MAX_RETRIES)
@@ -443,9 +443,7 @@ class ModelProviderTests(SandboxTestCase):
             ("medium", {"enable_thinking": True, "reasoning_effort": "medium"}),
         ):
             with self.subTest(effort=effort):
-                settings = AgentSettings(
-                    reasoning_effort=cast(Literal["none", "medium"], effort), top_k=10
-                )
+                settings = AgentSettings(reasoning_effort=effort, top_k=10)
                 model = create_model(
                     ModelSelection(
                         runtime="vllm",
@@ -478,7 +476,7 @@ class ModelProviderTests(SandboxTestCase):
             ):
                 with self.subTest(tool_choice=tool_choice, strict=strict):
                     settings = AgentSettings(
-                        tool_choice=cast(Literal["required", "auto"], tool_choice),
+                        tool_choice=tool_choice,
                         strict_parameterless_tools=strict,
                     )
                     model = create_model(
@@ -619,7 +617,7 @@ class ModelProviderTests(SandboxTestCase):
                         model=name,
                         provider="selected-provider",
                         settings=AgentSettings(
-                            reasoning_effort=cast(Literal["medium", "none"], effort),
+                            reasoning_effort=effort,
                             temperature=1.0,
                             top_p=0.95,
                         ),

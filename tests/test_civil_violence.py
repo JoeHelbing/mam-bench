@@ -13,6 +13,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from mam_bench.scheduling import TurnScheduler
 from mam_bench.simulations.civil_violence.agents import (
+    Action,
     CitizenAction,
     CitizenAgent,
     Defer,
@@ -1086,7 +1087,7 @@ class CivilViolenceTests(SandboxTestCase):
             recorded: list[object] = []
             original_choose = sim.agents[poster].choose_action
 
-            async def spy() -> object:
+            async def spy() -> Action:
                 chosen = await original_choose()
                 recorded.append(chosen)
                 return chosen

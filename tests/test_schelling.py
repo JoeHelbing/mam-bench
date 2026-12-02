@@ -11,7 +11,7 @@ import numpy as np
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from mam_bench.simulations.schelling.agents import ModelControlledAgent, Move, OrdinaryAgent
+from mam_bench.simulations.schelling.agents import Action, ModelControlledAgent, Move, OrdinaryAgent
 from mam_bench.simulations.schelling.results import EvaluationResult, Outcome
 from mam_bench.simulations.schelling.simulation import SchellingSim
 from support import SandboxTestCase, observation, records, runtime, schelling
@@ -504,7 +504,7 @@ class SchellingTests(SandboxTestCase):
             recorded: list[object] = []
             original_choose = sim.agents[poster].choose_action
 
-            async def spy() -> object:
+            async def spy() -> Action:
                 chosen = await original_choose()
                 recorded.append(chosen)
                 return chosen

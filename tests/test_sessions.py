@@ -152,6 +152,40 @@ class CompactionModel:
         return _response(TextPart(f"normal-{self.normal_requests}"), cost=self.normal_cost)
 
 
+class MeasuredModel:
+    """Reports input tokens the way a provider does, so context estimates anchor on them.
+
+    Each turn reads the board once, so the history holds tool results, and every request
+    records any earlier tool result whose content changed.
+    """
+
+    def __init__(self) -> None:
+        self.summary_requests = 0
+        self.tool_results: dict[str, object] = {}
+        self.rewritten: list[str] = []
+
+    async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent = len(info.instructions or "") + len(str(info.function_tools))
+        sent += sum(len(str(getattr(part, "content", ""))) for m in messages for part in m.parts)
+        usage = RequestUsage(input_tokens=sent // 4, output_tokens=2)
+        parts: list[TextPart | ToolCallPart] = [TextPart("ok")]
+        if info.instructions is not None and info.instructions.startswith(
+            "You are a context summarization assistant."
+        ):
+            self.summary_requests += 1
+            parts = [TextPart("## Current state\nThe compacted history is retained.")]
+        else:
+            for message in messages:
+                for part in message.parts:
+                    if isinstance(part, ToolReturnPart):
+                        first = self.tool_results.setdefault(part.tool_call_id, part.content)
+                        if part.content != first:
+                            self.rewritten.append(part.tool_call_id)
+            if any(isinstance(part, UserPromptPart) for part in messages[-1].parts):
+                parts = [ToolCallPart("read_messages", {})]
+        return ModelResponse(parts=parts, usage=usage, model_name="scripted", provider_name="test")
+
+
 async def _drain_events(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
     async for _ in events:
         pass
@@ -717,6 +751,22 @@ class AgentSessionsTests(SandboxTestCase):
         for identity in ("a", "b"):
             with self.assertRaisesRegex(ExecutionFailure, "unusable response"):
                 await failed.run(identity, "go", deps=None)
+
+    async def test_tool_results_are_never_cleared(self) -> None:
+        # Only our compaction may shrink history. Coder bundles ClearToolResults at the same
+        # 70% trigger; kludge.py removes it. If a toolkit update brings back any rewriting of
+        # earlier tool results, decide how to handle it; do not let it change runs.
+        window = 40_000
+        model = MeasuredModel()
+        runtime = AgentSessions(
+            Agent(FunctionModel(model, profile={"context_window": window})),
+            context_window_tokens=window,
+        )
+        for turn in range(120):
+            await runtime.run("a", f"{turn} " + "x" * 2_000, deps=None)
+        self.assertGreaterEqual(model.summary_requests, 2, "the history never reached the trigger")
+        self.assertGreater(len(model.tool_results), 3, "too few tool results to clear")
+        self.assertEqual(model.rewritten, [], "an earlier tool result was rewritten")
 
     async def test_compaction_uses_same_model_and_native_usage(self) -> None:
         model = CompactionModel()

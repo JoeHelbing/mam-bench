@@ -365,6 +365,21 @@ class ModelProviderTests(SandboxTestCase):
                 self.addAsyncCleanup(client.close)
                 self.assertEqual(client.max_retries, PROVIDER_MAX_RETRIES)
 
+    async def test_discovered_context_window_reaches_the_model(self) -> None:
+        # Toolkit context limits, such as Coder's tool-result clearing, read the model's
+        # window; without it, models missing from the price registry assume 200k.
+        selections = (
+            ModelSelection(runtime="openrouter", model="vendor/model", provider="p"),
+            ModelSelection(
+                runtime="vllm", model="served", base_url="https://compatible.example.test/v1"
+            ),
+        )
+        for selected in selections:
+            with self.subTest(runtime=selected.runtime):
+                model = create_model(selected, context_window=1_040_000)
+                self.addAsyncCleanup(model.client.close)  # ty: ignore[missing-attribute]
+                self.assertEqual(model.context_window, 1_040_000)
+
     async def test_vllm_uses_native_profile_and_request_format(self) -> None:
         model = create_model(
             ModelSelection(

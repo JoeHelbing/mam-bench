@@ -140,9 +140,9 @@ def load_benchmark_config(
 ) -> BenchmarkConfig:
     """Validate every case before constructing a provider or creating output."""
     with model_path.open("rb") as source:
-        model = cast(object, yaml.safe_load(source))  # pyright: ignore[reportUnknownMemberType]
+        model = cast(object, yaml.safe_load(source))
     with suite_path.open("rb") as source:
-        suite = cast(object, yaml.safe_load(source))  # pyright: ignore[reportUnknownMemberType]
+        suite = cast(object, yaml.safe_load(source))
     if not isinstance(suite, dict):
         raise ValueError("suite YAML must be a mapping containing cases")
     return BenchmarkConfig.model_validate(

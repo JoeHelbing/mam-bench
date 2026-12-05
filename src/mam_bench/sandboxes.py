@@ -36,7 +36,7 @@ def sandbox_image() -> Image:
 
 
 def new_workspace(timeout_seconds: int) -> modal_sandbox.ModalSandboxBackend:
-    credentials = ModalSettings()  # pyright: ignore[reportCallIssue]
+    credentials = ModalSettings()
     # The SDK reads host credentials from the environment. Do not pass them as sandbox env.
     os.environ["MODAL_TOKEN_ID"] = credentials.token_id.get_secret_value()
     os.environ["MODAL_TOKEN_SECRET"] = credentials.token_secret.get_secret_value()

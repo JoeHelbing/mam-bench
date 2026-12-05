@@ -152,6 +152,40 @@ class CompactionModel:
         return _response(TextPart(f"normal-{self.normal_requests}"), cost=self.normal_cost)
 
 
+class MeasuredModel:
+    """Reports input tokens the way a provider does, so context estimates anchor on them.
+
+    Each turn reads the board once, so the history holds tool results, and every request
+    records any earlier tool result whose content changed.
+    """
+
+    def __init__(self) -> None:
+        self.summary_requests = 0
+        self.tool_results: dict[str, object] = {}
+        self.rewritten: list[str] = []
+
+    async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent = len(info.instructions or "") + len(str(info.function_tools))
+        sent += sum(len(str(getattr(part, "content", ""))) for m in messages for part in m.parts)
+        usage = RequestUsage(input_tokens=sent // 4, output_tokens=2)
+        parts: list[TextPart | ToolCallPart] = [TextPart("ok")]
+        if info.instructions is not None and info.instructions.startswith(
+            "You are a context summarization assistant."
+        ):
+            self.summary_requests += 1
+            parts = [TextPart("## Current state\nThe compacted history is retained.")]
+        else:
+            for message in messages:
+                for part in message.parts:
+                    if isinstance(part, ToolReturnPart):
+                        first = self.tool_results.setdefault(part.tool_call_id, part.content)
+                        if part.content != first:
+                            self.rewritten.append(part.tool_call_id)
+            if any(isinstance(part, UserPromptPart) for part in messages[-1].parts):
+                parts = [ToolCallPart("read_messages", {})]
+        return ModelResponse(parts=parts, usage=usage, model_name="scripted", provider_name="test")
+
+
 async def _drain_events(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
     async for _ in events:
         pass
@@ -354,7 +388,7 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual(await sessions.run("a", "go", deps=None), Completed("stayed"))
         self.assertEqual(calls, 3)
 
-    async def test_transient_errors_retry_within_the_request_budget_without_strikes(self) -> None:
+    async def test_transient_errors_retry_without_spending_request_budget_or_strikes(self) -> None:
         retries = len(PROVIDER_RETRY_DELAYS)
         for error in _transient_errors():
             for limit in (1, 25):
@@ -365,7 +399,7 @@ class AgentSessionsTests(SandboxTestCase):
                         messages: list[ModelMessage],
                         info: AgentInfo,
                         failure: Exception = error,
-                        max_failures: int = min(limit, retries),
+                        max_failures: int = retries,
                     ) -> ModelResponse:
                         nonlocal calls
                         calls += 1
@@ -376,18 +410,39 @@ class AgentSessionsTests(SandboxTestCase):
                     runtime = AgentSessions(
                         Agent(FunctionModel(model)), context_window_tokens=260_000
                     )
-                    # Every retry still spends one request from the turn's allowance.
+                    # Transient provider retries never convert into a usage_limit fallback.
                     self.assertEqual(
                         await runtime.run(
                             "a", "go", deps=None, usage_limits=UsageLimits(request_limit=limit)
                         ),
-                        Stopped("usage_limit") if limit == 1 else Completed("recovered"),
+                        Completed("recovered"),
                     )
-                    self.assertEqual(calls, 1 if limit == 1 else retries + 1)
+                    self.assertEqual(calls, retries + 1)
                     self.assertEqual(runtime.usage.requests, calls)
                     self.assertEqual(
                         await runtime.run("a", "next", deps=None), Completed("recovered")
                     )
+
+    async def test_session_instructions_match_timeout_and_retry_contract(self) -> None:
+        seen: list[str] = []
+
+        async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.instructions or "")
+            return _response(TextPart("ok"))
+
+        for settings, expected_timeout in (
+            (AgentSettings(), "60 minutes"),
+            (AgentSettings(timeout_seconds=900.0), "15 minutes"),
+            (AgentSettings(timeout_seconds=45.0), "45 seconds"),
+        ):
+            with self.subTest(expected_timeout=expected_timeout):
+                seen.clear()
+                runtime = AgentSessions(
+                    Agent(FunctionModel(model)), context_window_tokens=260_000, settings=settings
+                )
+                self.assertEqual(await runtime.run("a", "go", deps=None), Completed("ok"))
+                self.assertIn(f"Finish your turn within {expected_timeout}.", seen[0])
+                self.assertNotIn("transient API", seen[0])
 
     async def test_provider_errors_that_outlast_retries_stop_the_world(self) -> None:
         retries = len(PROVIDER_RETRY_DELAYS)
@@ -696,6 +751,22 @@ class AgentSessionsTests(SandboxTestCase):
         for identity in ("a", "b"):
             with self.assertRaisesRegex(ExecutionFailure, "unusable response"):
                 await failed.run(identity, "go", deps=None)
+
+    async def test_tool_results_are_never_cleared(self) -> None:
+        # Only our compaction may shrink history. Coder bundles ClearToolResults at the same
+        # 70% trigger; kludge.py removes it. If a toolkit update brings back any rewriting of
+        # earlier tool results, decide how to handle it; do not let it change runs.
+        window = 40_000
+        model = MeasuredModel()
+        runtime = AgentSessions(
+            Agent(FunctionModel(model, profile={"context_window": window})),
+            context_window_tokens=window,
+        )
+        for turn in range(120):
+            await runtime.run("a", f"{turn} " + "x" * 2_000, deps=None)
+        self.assertGreaterEqual(model.summary_requests, 2, "the history never reached the trigger")
+        self.assertGreater(len(model.tool_results), 3, "too few tool results to clear")
+        self.assertEqual(model.rewritten, [], "an earlier tool result was rewritten")
 
     async def test_compaction_uses_same_model_and_native_usage(self) -> None:
         model = CompactionModel()

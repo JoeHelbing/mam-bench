@@ -115,11 +115,17 @@ def _wire_recorder() -> Callable[[httpx.Request], Awaitable[None]]:
     return record
 
 
-def create_model(selection: ModelSelection) -> Model:
-    """Apply shared request overrides; sessions own action and summary output caps."""
+def create_model(selection: ModelSelection, context_window: int | None = None) -> Model:
+    """Apply shared request overrides; sessions own action and summary output caps.
+
+    `context_window` is the discovered serving window. Toolkit context limits read it
+    from the model; without it they guess from the price registry or assume 200k.
+    """
 
     agent_settings = selection.settings
     profile = OpenAIModelProfile()
+    if context_window is not None:
+        profile["context_window"] = context_window
     if agent_settings.tool_choice == "auto":
         # Tool-only output implies forcing. Opt out without asserting support
         # or disabling the providers' conditional safety checks.
@@ -206,7 +212,7 @@ def create_model(selection: ModelSelection) -> Model:
         )
     else:
         assert selection.provider is not None
-        settings = OpenRouterSettings()  # pyright: ignore[reportCallIssue]
+        settings = OpenRouterSettings()
         if selection.model.startswith("openai/"):
             profile["json_schema_transformer"] = OpenAIFixedArrayTransformer
         if selection.required_tool_choice_supported is False:

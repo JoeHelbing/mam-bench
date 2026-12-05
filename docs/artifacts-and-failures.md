@@ -25,6 +25,7 @@
     null-outcome.json
     controlled-outcome.json
     result.json                  # one simulation-owned result, including scores
+    messages.jsonl               # shared message board posts, when any are posted
     turns.jsonl                  # exhausted-turn reason and fallback, when needed
     failure.json                 # failed case, when storage permits
 ```
@@ -57,12 +58,13 @@ usage artifact.
 `Agent.instrument_all()` is the single source of saved agent data: prompts,
 replies, returned reasoning, tool arguments/results, and usage. Model-controlled
 simulation turns use native streaming; completed responses are assembled into
-model spans. There are no separate Harness message snapshots, board archives,
+model spans. There are no separate Harness message snapshots,
 stream-event files, or raw vLLM chunks. Instrumentation does not record each
 chunk as it arrives, and interrupted streams may lack partial response content.
 Compaction does not erase earlier exported spans; nested summary requests are
-instrumented too. Session histories and board messages remain in memory for
-execution. Coder commands and file operations appear as native tool spans.
+instrumented too. Session histories remain in memory for execution; shared
+message board posts are appended to each case's `messages.jsonl` as they are
+posted. Coder commands and file operations appear as native tool spans.
 Package logs record session and sandbox IDs for cleanup diagnostics. Workspace
 files are not copied into local artifacts and are lost when the sandbox is
 terminated; notebook memory tools have been removed.

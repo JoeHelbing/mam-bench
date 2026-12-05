@@ -654,6 +654,16 @@ class CivilViolenceTests(SandboxTestCase):
             )
             assert sim.sessions is not None
             self.assertIn("I am jailed", (await sim.sessions.board.read("inspector")).content)
+            archived = [
+                json.loads(line)
+                for line in (Path(directory) / "case" / "messages.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(
+                [(r["sequence"], r["step"], r["author_id"], r["text"]) for r in archived],
+                [(0, 1, str(jailed_id), "I am jailed")],
+            )
             self.assertGreater(
                 len(sim.sessions.history(str(jailed_id))),
                 len(sim.sessions.history(str(sim.controlled_agent_ids[1]))),

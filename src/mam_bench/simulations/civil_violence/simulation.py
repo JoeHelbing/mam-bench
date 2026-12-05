@@ -99,6 +99,7 @@ class CivilViolenceSim:
                 model_agent.model_interface(runtime),
                 settings=runtime.settings,
                 context_window_tokens=runtime.context_window_tokens,
+                writer=runtime.writer,
             )
             if runtime
             else None

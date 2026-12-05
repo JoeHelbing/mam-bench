@@ -440,6 +440,16 @@ class SchellingTests(SandboxTestCase):
             )
             for identity in settings.controlled_agent_ids:
                 self.assertEqual(unread[identity, 3], 0 if identity == poster else 2)
+            archived = [
+                json.loads(line)
+                for line in (Path(directory) / "case" / "messages.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(
+                [(r["sequence"], r["step"], r["author_id"], r["text"]) for r in archived],
+                [(0, 1, str(poster), "hello"), (1, 2, str(poster), "hello")],
+            )
 
     async def test_board_calls_sent_with_the_action_still_run(self) -> None:
         requests: dict[tuple[int, int], int] = {}

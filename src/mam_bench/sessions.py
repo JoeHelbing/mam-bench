@@ -54,6 +54,7 @@ from pydantic_ai_harness import (
     modal_sandbox,
 )
 
+from mam_bench.artifacts import ArtifactWriter
 from mam_bench.communication import MessageBoard, MessagePage
 from mam_bench.config import AgentSettings
 from mam_bench.diagnostics import ExecutionFailure, failure_trace
@@ -277,6 +278,7 @@ claimed, does not count toward those three.
         *,
         context_window_tokens: int,
         settings: AgentSettings | None = None,
+        writer: ArtifactWriter | None = None,
     ) -> None:
         self._agent = agent
         self._settings = settings or AgentSettings()
@@ -285,7 +287,7 @@ claimed, does not count toward those three.
         self._closed = False
         self._failure: BaseException | None = None
         self._usage = RunUsage()
-        self.board = MessageBoard()
+        self.board = MessageBoard(writer=writer)
 
     async def __aenter__(self) -> AgentSessions[AgentDepsT, OutputDataT]:
         self._check_active()
@@ -362,7 +364,7 @@ claimed, does not count toward those three.
             return await self.board.read(session_id)
 
         async def post_message(text: str) -> int:
-            """Post up to 4000 characters for other model agents to read from the shared board."""
+            """Post up to 4000 characters to the shared board and return its sequence number."""
             return await self.board.post(session_id, text)
 
         tools.add_function(

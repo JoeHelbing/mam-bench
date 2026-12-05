@@ -70,4 +70,4 @@ Native call and conversation IDs identify requests and sessions in those traces.
 Native exception details are retained in traces; package logs also retain provider
 error bodies, including streaming errors. Sessions keep conversation history and
 the shared board in memory for execution, without separate conversation archives
-or stream files.
+or stream files; board posts are also appended to each case's `messages.jsonl`.

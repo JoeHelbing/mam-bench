@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.config import AgentSettings, BenchmarkConfig, CaseSettings, ModelSelection
 from mam_bench.diagnostics import ExecutionFailure
+from mam_bench.model_setup import ResolvedModelSetup
 from mam_bench.qualification import FallbackLedger
 from mam_bench.runner import (
     BenchmarkResult,
@@ -305,10 +307,10 @@ class RunnerTests(SandboxTestCase):
                 cases=(schelling(max_steps=1),),
                 output_directory=Path(directory),
             )
-            seen: list[ModelSelection] = []
+            seen: list[tuple[ModelSelection, int]] = []
 
-            def model_factory(selected: ModelSelection) -> FunctionModel:
-                seen.append(selected)
+            def model_factory(setup: ResolvedModelSetup) -> FunctionModel:
+                seen.append((setup.selection, setup.context_window_tokens))
                 return streaming_model(FunctionModel(stay))
 
             runner = BenchmarkRunner(config, model_factory=model_factory)
@@ -321,7 +323,7 @@ class RunnerTests(SandboxTestCase):
             )
             with patch("mam_bench.runner.resolve_model_setup", resolve):
                 result = await runner.run()
-            self.assertEqual(seen, [effective])
+            self.assertEqual(seen, [(effective, 16_384)])
             self.assertEqual(result.model, effective)
             assert runner.output_directory is not None
             output = runner.output_directory
@@ -331,6 +333,24 @@ class RunnerTests(SandboxTestCase):
             self.assertEqual(record["model"]["settings"]["max_completion_tokens"], 512)
             self.assertEqual(record["metadata"]["source"], "test-endpoint")
             self.assertTrue((output / "cases/001/result.json").exists())
+
+    async def test_default_model_carries_the_discovered_context_window(self) -> None:
+        runner = BenchmarkRunner(
+            BenchmarkConfig(
+                model=selection(),
+                cases=(schelling(max_steps=1),),
+                output_directory=Path("unused"),
+            )
+        )
+        setup = ResolvedModelSetup(
+            ModelSelection(runtime="openrouter", model="vendor/model", provider="p"),
+            1_040_000,
+            {},
+        )
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "offline-test-key"}):
+            model = runner.model_factory(setup)
+        self.addAsyncCleanup(model.client.close)  # ty: ignore[missing-attribute]
+        self.assertEqual(model.context_window, 1_040_000)
 
     async def test_provider_rejection_at_startup_probe_starts_no_case(self) -> None:
         requests: list[list[ModelMessage]] = []

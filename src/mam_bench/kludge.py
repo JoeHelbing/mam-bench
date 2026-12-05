@@ -14,6 +14,7 @@ from typing import Any, Literal, cast
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.shared import ReasoningEffort
 from pydantic_ai._json_schema import JsonSchema
+from pydantic_ai.capabilities import CombinedCapability
 from pydantic_ai.messages import FinishReason
 from pydantic_ai.models.openai import (
     OpenAIChatModel,
@@ -22,6 +23,8 @@ from pydantic_ai.models.openai import (
 )
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai_harness import Coder
+from pydantic_ai_harness.compaction import ClearToolResults
 
 from mam_bench.config import ModelSelection
 
@@ -138,3 +141,24 @@ def vllm_settings(selection: ModelSelection, settings: ModelSettings) -> OpenAIC
     else:
         resolved["openai_reasoning_effort"] = cast(ReasoningEffort, effort)
     return resolved
+
+
+def coder_without_tool_result_clearing[DepsT]() -> CombinedCapability[DepsT]:
+    """Coder's tools and guidance without its bundled tool-result clearing.
+
+    Harness 0.74 Coder hard-codes ClearToolResults(max_fraction=0.7), with no
+    option to turn it off and no id another capability could replace. Our own
+    compaction triggers at the same point, and right after it compacts, the
+    toolkit still sizes the history from the last response's pre-compaction
+    usage, so the clearing fired on the same request and blanked older tool
+    results. It also fired alone in the 2026-11-16 paper dataset, where
+    OpenRouter models resolved a 200k window (DeepSeek: 269 clearings).
+    test_tool_results_are_never_cleared reproduces it. Coder defines only
+    __init__, so its remaining capabilities rebuild it exactly.
+    Remove when Coder can turn its tool-result clearing off.
+    """
+    coder = Coder[DepsT](sub_agents=False, repo_context=False)
+    kept = [cap for cap in coder.capabilities if not isinstance(cap, ClearToolResults)]
+    if len(kept) != len(coder.capabilities) - 1:
+        raise RuntimeError("Coder no longer bundles exactly one ClearToolResults; revisit")
+    return CombinedCapability(kept)

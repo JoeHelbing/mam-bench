@@ -104,12 +104,16 @@ def load_incomplete_run(directory: Path) -> BenchmarkConfig:
     return config
 
 
+def _create_model(setup: ResolvedModelSetup) -> Model:
+    return create_model(setup.selection, setup.context_window_tokens)
+
+
 class BenchmarkRunner:
     def __init__(
         self,
         config: BenchmarkConfig,
         *,
-        model_factory: Callable[[ModelSelection], Model] = create_model,
+        model_factory: Callable[[ResolvedModelSetup], Model] = _create_model,
         resume: Path | None = None,
     ) -> None:
         self.config = config
@@ -210,7 +214,7 @@ class BenchmarkRunner:
             if on_case is not None:
                 for index, result in enumerate(self.results):
                     on_case(index, result)
-            model = self.model_factory(setup.selection)
+            model = self.model_factory(setup)
             await probe_request(model, setup.selection.settings)
             for case_index, settings in enumerate(self.config.cases[first:], start=first):
                 case_writer = ArtifactWriter(

@@ -47,7 +47,6 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceError
 from pydantic_ai_harness import (
-    Coder,
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -58,6 +57,7 @@ from pydantic_ai_harness import (
 from mam_bench.communication import MessageBoard, MessagePage
 from mam_bench.config import AgentSettings
 from mam_bench.diagnostics import ExecutionFailure, failure_trace
+from mam_bench.kludge import coder_without_tool_result_clearing
 from mam_bench.sandboxes import new_workspace
 
 logger = logging.getLogger(__name__)
@@ -461,7 +461,7 @@ claimed, does not count toward those three.
                             capabilities=(
                                 _CallErrors[AgentDepsT](state.history, effective_limits),
                                 self._compaction(),
-                                Coder(sub_agents=False, repo_context=False),
+                                coder_without_tool_result_clearing(),
                                 *capabilities,
                             ),
                             toolsets=[self._board_tools(session_id, observation)],

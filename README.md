@@ -101,7 +101,8 @@ Sandbox startup is separate from the model-turn timeout.
 
 The shared custom image includes Python 3.14, NumPy 2.5.2, git, ripgrep, and
 util-linux. Coder supplies file tools and a shell, with subagents and repository
-context disabled. Agents retain their own workspace files between turns and
+context disabled. Its bundled tool-result clearing is removed, so only
+MAM-Bench's own compaction shrinks an agent's history. Agents retain their own workspace files between turns and
 can create notes or scripts. `observe()` returns their local observation;
 Python code can use `from observe import observe` to read the same snapshot.
 Each turn refreshes `observation.json`.

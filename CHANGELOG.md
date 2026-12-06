@@ -1,5 +1,25 @@
 # Changelog
 
+## [4.0.0](https://github.com/JoeHelbing/mam-bench/compare/v3.0.0...v4.0.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* **scoring:** Case scores are now the time-mean gap against the reference world on a 100-point scale in both Schelling and Civil Violence (holding early-stopped worlds at their final value up to max_steps). The null-policy world, its artifacts, and null_score/adjusted_score fields are removed, and total_score sums case scores directly. Civil Violence no longer adds a separate revolution bonus or revolution_points field. Agent observations in both simulations now carry current, per-step reference, and final reference outcome values.
+* **simulations:** Civil Violence jail terms now sample 1..max_jail_term (max_jail_term >= 1) and release on the step jail_remaining reaches 0, changing trajectories relative to v3.0.0.
+
+### Features
+
+* **scoring:** score time-mean gap against reference world ([#114](https://github.com/JoeHelbing/mam-bench/issues/114)) ([c27faa0](https://github.com/JoeHelbing/mam-bench/commit/c27faa03323b8349a3cb618ea7d852a7a4607e50))
+
+
+### Bug Fixes
+
+* **board:** persist posts, keep newest search matches, add page notes ([#113](https://github.com/JoeHelbing/mam-bench/issues/113)) ([e642794](https://github.com/JoeHelbing/mam-bench/commit/e642794a6a2aa784273afc23806296768c4676c1))
+* **deps:** update pydantic-ai ([#109](https://github.com/JoeHelbing/mam-bench/issues/109)) ([0bed189](https://github.com/JoeHelbing/mam-bench/commit/0bed189d9766a60b617567af0590fb70e3abd66a))
+* **sessions:** stop Coder's hidden tool-result clearing ([#112](https://github.com/JoeHelbing/mam-bench/issues/112)) ([70933cd](https://github.com/JoeHelbing/mam-bench/commit/70933cd7c731d4264a7a0d3d29037413b7c40bca))
+* **simulations:** fix jail custody duration, turn contracts, and runtime hot paths ([#107](https://github.com/JoeHelbing/mam-bench/issues/107)) ([76bb5d1](https://github.com/JoeHelbing/mam-bench/commit/76bb5d1ace9f4aae6cbb466cc2dd34662fd90be0))
+
 ## [3.0.0](https://github.com/JoeHelbing/mam-bench/compare/v2.0.0...v3.0.0) (2026-11-16)
 
 

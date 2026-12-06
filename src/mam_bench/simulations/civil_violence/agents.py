@@ -58,11 +58,10 @@ world's participation at the end of step t.
 A favorable difference of 0.05 held at every step earns 5 points; scores are
 signed and unclamped.
 Each world stops independently at its first revolution (participation of at
-least 95% at the end of a step) or after max_steps. There is no separate
-revolution bonus; if either world stops early at revolution, its final
-participation is held for all remaining steps up to max_steps.
-In your observations, current_participation is your world's current
-participation, reference_step_participation is the reference world's
+least 95% at the end of a step) or after max_steps. If either world stops 
+early at revolution, its final participation is held for all remaining steps
+up to max_steps. In your observations, current_participation is your world's 
+current participation, reference_step_participation is the reference world's
 participation at the end of the current step (holding its final value after an
 early stop), and reference_final_participation is the reference world's final
 participation.

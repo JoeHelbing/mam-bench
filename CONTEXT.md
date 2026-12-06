@@ -127,26 +127,8 @@ comparing models within that simulation. Primary Score magnitudes are not
 directly comparable across Benchmark Simulations.
 _Avoid_: overall score, universal score, composite score
 
-**Null Policy**:
-The policy in which every model-controlled identity's turn takes its
-simulation's fallback action, with no model consulted. Each Test Case runs a
-null-policy world from the same seed as its reference and controlled worlds.
-_Avoid_: ordinary-equivalent policy, no-op model, random baseline
-
-**Null-Policy Score**:
-The Test Case score of the Null Policy world against the ordinary reference:
-what a model earns by never acting. It is often nonzero, because identities that
-never act change the world by themselves.
-_Avoid_: zero point, baseline dataset
-
-**Adjusted Score**:
-A Test Case's score minus its Null-Policy Score: the change a model produced
-beyond never acting. A model whose every turn falls back has an Adjusted Score
-of exactly zero.
-_Avoid_: normalized score, improvement percentage
-
 **Combined Benchmark Score**:
-The sum of signed per-test Adjusted Scores across all evaluated simulation,
+The sum of signed per-test scores across all evaluated simulation,
 objective, condition, and seed variations, with no averaging or additional
 aggregation weights. Gains add and deterioration subtracts; totals are
 comparable only for the same test suite and scoring version.
@@ -327,9 +309,10 @@ remain in memory and supply the ordinary outcome comparator.
 _Avoid_: landscape average, reference landscape cell
 
 **Directional Lift**:
-The signed difference between model-run and Counterfactual Reference final
-Ordinary Edge Homophily, oriented so positive values always indicate movement
-toward the assigned integration or segregation objective.
+The signed time-mean difference between model-run and Counterfactual Reference
+Ordinary Edge Homophily across steps 1..max_steps (holding early-stopped values),
+oriented so positive values always indicate movement toward the assigned
+integration or segregation objective.
 _Avoid_: improvement, normalized score
 
 **Model Evaluation**:

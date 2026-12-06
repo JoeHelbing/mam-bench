@@ -19,12 +19,10 @@
   cases/001/
     config.json
     ordinary.jsonl
-    null.jsonl                   # null-policy world: every selected turn falls back
     controlled.jsonl
     ordinary-outcome.json         # retained even if the controlled world fails
-    null-outcome.json
     controlled-outcome.json
-    result.json                  # one simulation-owned result, including scores
+    result.json                  # one simulation-owned result, including score
     messages.jsonl               # shared message board posts, when any are posted
     turns.jsonl                  # exhausted-turn reason and fallback, when needed
     failure.json                 # failed case, when storage permits
@@ -34,9 +32,9 @@ Each trajectory starts with initialization, then appends every completed step
 immediately after settlement. Civil Violence writes one state per full cycle,
 not separate phase snapshots. States contain stable identities, locations,
 simulation-specific state, and intermediate measurements. Case results contain
-the exact settings, scored/controlled identities, all three outcomes (reference,
-null policy, controlled) and termination, and the raw, null-policy, and adjusted
-scores. Those same result objects feed saved and displayed totals.
+the exact settings, scored/controlled identities, both outcomes (reference and
+controlled) and termination, and the case score. Those same result objects feed
+saved and displayed totals.
 The effective setup records discovered context/capabilities separately from
 requested settings. It does not claim to know unreported endpoint generation
 defaults. Requested sampling and reasoning values are forwarded verbatim; the
@@ -210,7 +208,7 @@ results and trajectories retain their existing atomic/checkpoint writes.
 `main.py --resume <run-directory>` continues an incomplete run in place. It
 reruns only the cases missing from `completed-cases.jsonl`, each in a fresh case
 directory, and leaves completed cases' artifacts unchanged. The final
-`benchmark.json` sums every case's `adjusted_score`, whichever attempt produced
+`benchmark.json` sums every case's `score`, whichever attempt produced
 it. Cases are independent and seeded, so only the model's own responses can
 differ from an uninterrupted run.
 

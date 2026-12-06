@@ -48,7 +48,6 @@ class CivilViolenceSim:
         settings: CivilViolenceSettings,
         *,
         runtime: CaseRuntime | None = None,
-        null_policy: bool = False,
     ) -> None:
         self.settings, self.runtime = settings, runtime
         self.rng = np.random.default_rng(settings.seed)
@@ -79,9 +78,7 @@ class CivilViolenceSim:
             )
         )
         self.scored_agent_ids = tuple(i for i in self.citizens if i not in self.replacement_ids)
-        self.controlled_agent_ids: tuple[int, ...] = (
-            self.replacement_ids if runtime or null_policy else ()
-        )
+        self.controlled_agent_ids: tuple[int, ...] = self.replacement_ids if runtime else ()
         self.agents: dict[int, SimulationAgent] = {}
         for i in self.citizens:
             agent_type = (
@@ -104,6 +101,7 @@ class CivilViolenceSim:
             if runtime
             else None
         )
+        self.reference_participation: tuple[float, ...] | None = None
         self.steps = 0
         self.termination: Literal["revolution", "horizon"] | None = None
         self._lock = Lock()
@@ -134,6 +132,15 @@ class CivilViolenceSim:
     @property
     def participation(self) -> float:
         return self.participating_count / len(self.scored_agent_ids)
+
+    def reference_participation_at(self, step: int) -> float | None:
+        if not self.reference_participation:
+            return None
+        return self.reference_participation[min(step, len(self.reference_participation) - 1)]
+
+    @property
+    def reference_final_participation(self) -> float | None:
+        return self.reference_participation[-1] if self.reference_participation else None
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -394,8 +401,7 @@ class CivilViolenceSim:
                 },
             )
             reference_outcome = await self.run(runtime.writer, "ordinary")
-            null = CivilViolenceSim(self.settings, null_policy=True)
-            null_outcome = await null.run(runtime.writer, "null")
+            controlled.reference_participation = reference_outcome.participation
 
             controlled_outcome = await controlled.run(runtime.writer, "controlled")
             result = EvaluationResult(
@@ -403,7 +409,6 @@ class CivilViolenceSim:
                 controlled_agent_ids=self.replacement_ids,
                 scored_agent_ids=self.scored_agent_ids,
                 reference=reference_outcome,
-                null=null_outcome,
                 controlled=controlled_outcome,
             )
             runtime.writer.write("result.json", result)

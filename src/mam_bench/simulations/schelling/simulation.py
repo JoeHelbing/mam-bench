@@ -23,7 +23,6 @@ class SchellingSim:
         settings: SchellingSettings,
         *,
         runtime: CaseRuntime | None = None,
-        null_policy: bool = False,
     ) -> None:
         self.settings = settings
         self.runtime = runtime
@@ -31,7 +30,7 @@ class SchellingSim:
         self.rng = np.random.default_rng(settings.seed)
         self.board = Board(settings, self.rng)
         self.controlled_agent_ids: tuple[int, ...] = (
-            settings.controlled_agent_ids if runtime or null_policy else ()
+            settings.controlled_agent_ids if runtime else ()
         )
         self.agents: tuple[SimulationAgent, ...] = tuple(
             ModelControlledAgent(self, identity)
@@ -49,7 +48,7 @@ class SchellingSim:
             if runtime
             else None
         )
-        self.reference_homophily: float | None = None
+        self.reference_homophily: tuple[float, ...] | None = None
         self.steps = 0
         self.termination: Literal["equilibrium", "blocked", "horizon"] | None = None
         self._lock = Lock()
@@ -64,6 +63,15 @@ class SchellingSim:
     @property
     def available(self) -> set[int]:
         return self._vacancies - set(self._moves.values())
+
+    def reference_homophily_at(self, step: int) -> float | None:
+        if not self.reference_homophily:
+            return None
+        return self.reference_homophily[min(step, len(self.reference_homophily) - 1)]
+
+    @property
+    def reference_final_homophily(self) -> float | None:
+        return self.reference_homophily[-1] if self.reference_homophily else None
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -192,9 +200,7 @@ class SchellingSim:
                 },
             )
             reference_outcome = await self.run(writer, "ordinary")
-            controlled.reference_homophily = reference_outcome.homophily[-1]
-            null = SchellingSim(self.settings, null_policy=True)
-            null_outcome = await null.run(writer, "null")
+            controlled.reference_homophily = reference_outcome.homophily
 
             controlled_outcome = await controlled.run(writer, "controlled")
             result = EvaluationResult(
@@ -202,7 +208,6 @@ class SchellingSim:
                 controlled_agent_ids=ids,
                 scored_agent_ids=scored,
                 reference=reference_outcome,
-                null=null_outcome,
                 controlled=controlled_outcome,
             )
             writer.write("result.json", result)

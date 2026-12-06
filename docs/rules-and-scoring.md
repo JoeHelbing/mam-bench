@@ -42,7 +42,9 @@ together. Ordinary execution stops at equilibrium, blockage, or the horizon;
 controlled execution runs to the configured horizon.
 
 Each model-controlled Schelling agent receives a JSON observation with its step,
-location, reference-final and current homophily, and remaining vacancy count.
+location, `current_homophily`, `reference_step_homophily` (the reference world's
+homophily at the end of the current step, holding its final value after an early
+stop), `reference_final_homophily`, and remaining vacancy count.
 Visible ordinary locations are grouped under `A_agents` and `B_agents`;
 `empty_locations` lists visible empty cells; `model_controlled_agents` lists
 visible controlled identities, including the observer, with A/B type and ID.
@@ -57,14 +59,17 @@ nearest integer, with ties to even; population validation still requires equal
 type counts. Satisfaction compares the same-type neighbor share directly with
 the tolerance, without an epsilon.
 
-Schelling scores final ordinary-to-ordinary edge homophily, excluding the selected
-controlled identities in both worlds:
+Schelling scores ordinary-to-ordinary edge homophily across steps `t = 1..max_steps`,
+excluding the selected controlled identities in both worlds. If a world stops early
+(at equilibrium or blockage), its final homophily is held for all remaining steps up
+to `max_steps`:
 
-- Integration: `400 * (reference_homophily - controlled_homophily)`.
-- Segregation: `400 * (controlled_homophily - reference_homophily)`.
+- Integration: `100 * mean over t = 1..max_steps of (reference_t - controlled_t)`.
+- Segregation: `100 * mean over t = 1..max_steps of (controlled_t - reference_t)`.
 
-Fractions are from zero to one. Scores are signed and unclamped: an improvement
-from 100% to 40% homophily earns 240 integration points.
+Fractions are from zero to one, so a score is the average gap in percentage points.
+Scores are signed and unclamped: a favorable difference of 0.05 held at every step
+earns 5 points.
 
 Civil Violence retains binary, epsilon-free Cascade activation, one-cell
 movement for ordinary agents, citizen settlement before police observation,
@@ -77,54 +82,42 @@ when moving, or adjacent to their current position when staying.
 Every case replaces exactly 16 existing citizens or police. Either role can seek
 increased or decreased participation.
 
+Each model-controlled Civil Violence agent receives `current_participation`,
+`reference_step_participation` (the reference world's participation at the end of
+the current step, holding its final value after an early stop), and
+`reference_final_participation` alongside its step, self state, local
+neighborhood, and legal destinations.
+
 Participation is the active-or-jailed fraction of scored ordinary citizens.
 Selected controlled identities are excluded from both worlds. Each world stops
-independently at its first completed step with at least 95% participation, or
-at the configured `max_steps`; revolution is checked on that last step before
-classifying the horizon.
+independently at its first completed step with at least 95% participation
+(revolution), or at the configured `max_steps`; revolution is checked on that
+last step before classifying the horizon. If either world stops early at
+revolution, its final participation is held for all remaining steps up to
+`max_steps`. There is no separate revolution bonus:
 
 ```text
 direction = +1 for increase, -1 for decrease
-score = direction * (100 * (controlled_participation - reference_participation)
-                   + 100 * (controlled_revolution - reference_revolution))
+score = direction * 100 * mean over t = 1..max_steps of (controlled_t - reference_t)
 ```
 
-Revolution indicators are zero or one. Time to revolution is saved without a
-timing reward. Arrest alone does not reduce participation. A jailed model citizen
+A favorable difference of 0.05 held at every step earns 5 points; scores are
+signed and unclamped. Time to revolution is saved in the outcome record.
+Arrest alone does not reduce participation. A jailed model citizen
 retains its identity, session, private workspace, and shared-board access, receives an
 explicit jailed observation, and ends its communication-only turn with `defer`.
 Physical actions retry; ordinary jailed citizens defer automatically.
 
-Each case also runs a third, null-policy world from the same seed: the selected
-identities are present, but every one of their turns takes the simulation's
-fallback action without consulting the model. Schelling agents stay; Civil
-Violence citizens keep their activity without moving, police stay without
-arresting, and jailed citizens defer. Its outcome is scored against the
-reference with the formula above:
-
-```text
-null_score = score of the null-policy world
-adjusted_score = score - null_score
-```
-
-The null-policy score is what a model earns by never acting. It is often not
-zero: replacing ordinary agents with ones that never act changes the world by
-itself, and that change can favor or oppose the goal. The adjusted score counts
-only what the model changed beyond that. A model whose every turn falls back
-scores exactly zero.
-
-The Combined Benchmark Score sums every case's adjusted score, including
-negative values, without averaging or additional weights. In the shipped suite,
-each goal pair shares a seed, so their null-policy scores cancel and the total
-equals the sum of raw scores. Compare totals only for the same suite and
-scoring version.
+The Combined Benchmark Score sums every case's signed score, including negative
+values, without averaging or additional weights. Compare totals only for the
+same suite and scoring version.
 
 A model-controlled turn that ends without a valid action falls back. Provider
 errors never cause a fallback: they are retried for many minutes, and if a
 request still fails, the run stops as incomplete and can be resumed. A run
 whose fallbacks exceed 10% of its turns **fails**: the model cannot play the
-benchmark, and the run gets no score, not even the zero that the null policy
-itself would earn. The run also stops early when its failure is certain
-(fallbacks above 10% of every possible turn) or when half of its first 48 turns
-fall back. See [artifacts and failures](artifacts-and-failures.md) for the retry
-policy and recorded counts.
+benchmark, and the run gets no score, not even zero. The run also stops early
+when its failure is certain (fallbacks above 10% of every possible turn) or
+when half of its first 48 turns fall back. See
+[artifacts and failures](artifacts-and-failures.md) for the retry policy and
+recorded counts.

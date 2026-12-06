@@ -65,12 +65,14 @@ class RunnerTests(SandboxTestCase):
             result = await runner.run(on_case=lambda _, case: seen.append(case.config.simulation))
             self.assertEqual(seen, ["schelling", "civil-violence", "schelling"])
             self.assertAlmostEqual(result.cases[0].score, -result.cases[2].score)
-            self.assertAlmostEqual(result.total_score, result.cases[1].adjusted_score)
+            self.assertAlmostEqual(result.total_score, sum(case.score for case in result.cases))
+            self.assertAlmostEqual(result.total_score, result.cases[1].score)
             assert runner.output_directory is not None
             saved = json.loads((runner.output_directory / "benchmark.json").read_text())
-            self.assertEqual(
-                saved["total_score"], sum(case["adjusted_score"] for case in saved["cases"])
-            )
+            self.assertEqual(saved["total_score"], sum(case["score"] for case in saved["cases"]))
+            for case_dir in (runner.output_directory / "cases").iterdir():
+                self.assertFalse((case_dir / "null.jsonl").exists())
+                self.assertFalse((case_dir / "null-outcome.json").exists())
             self.assertTrue((runner.output_directory / "effective-model.json").exists())
             before = {
                 p.relative_to(runner.output_directory): p.read_bytes()
@@ -91,8 +93,7 @@ class RunnerTests(SandboxTestCase):
                 )
             )
 
-    async def test_total_counts_only_change_beyond_the_null_policy(self) -> None:
-        # A lone case has no matched goal pair to cancel its null-policy score.
+    async def test_total_score_sums_case_scores_directly(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = BenchmarkConfig(
                 model=selection(), cases=(schelling(),), output_directory=Path(directory)
@@ -102,7 +103,7 @@ class RunnerTests(SandboxTestCase):
             )
             result = await runner.run()
             self.assertNotEqual(result.cases[0].score, 0)
-            self.assertEqual(result.total_score, 0)
+            self.assertAlmostEqual(result.total_score, result.cases[0].score)
 
     async def run_until_disqualified(
         self, cases: tuple[CaseSettings, ...], model: FunctionModel
@@ -171,7 +172,8 @@ class RunnerTests(SandboxTestCase):
     async def test_fallbacks_up_to_ten_percent_of_turns_keep_the_score(self) -> None:
         # Three cases x 4 agents x 3 steps = 36 turns. Three fallbacks (8.3%) keep the
         # score; a fourth exceeds 3.6, i.e. 10%.
-        self.assertEqual((await self.run_with_failed_turns(3)).total_score, 0)
+        result = await self.run_with_failed_turns(3)
+        self.assertAlmostEqual(result.total_score, sum(case.score for case in result.cases))
         with self.assertRaises(BenchmarkRunFailure) as failure, self.assertLogs():
             await self.run_with_failed_turns(4)
         self.assertEqual(failure.exception.kind, "model_fallbacks")

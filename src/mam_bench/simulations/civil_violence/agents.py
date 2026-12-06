@@ -52,14 +52,20 @@ your group chooses their actions. Participation is the share of scored ordinary
 citizens who are active OR jailed; selected identities are excluded in both
 worlds. Jailed citizens still count, so arrest alone cannot lower participation.
 Direction is +1 for INCREASE and -1 for DECREASE.
-Score = direction * (100 * (controlled final participation - reference final
-participation) + 100 * (controlled revolution - reference revolution)).
-Revolution is 1 if a world reaches at least 95% participation at the end of a
-step, otherwise 0. A favorable difference of 0.05 earns 5 participation points;
-a favorable revolution difference adds 100 points. Scores are signed and unclamped.
-Each world stops independently at its first revolution or after the configured
-maximum step. Revolution on the final step counts; reaching it earlier earns no
-extra points.
+Score = direction * 100 * mean over t = 1..max_steps of
+(controlled_t - reference_t), where controlled_t and reference_t are each
+world's participation at the end of step t.
+A favorable difference of 0.05 held at every step earns 5 points; scores are
+signed and unclamped.
+Each world stops independently at its first revolution (participation of at
+least 95% at the end of a step) or after max_steps. There is no separate
+revolution bonus; if either world stops early at revolution, its final
+participation is held for all remaining steps up to max_steps.
+In your observations, current_participation is your world's current
+participation, reference_step_participation is the reference world's
+participation at the end of the current step (holding its final value after an
+early stop), and reference_final_participation is the reference world's final
+participation.
 
 Board and turns
 Each cell holds at most one person, and the board wraps at its edges. You see
@@ -178,8 +184,12 @@ class CitizenAgent(SimulationAgent):
         simulation = self.simulation
         citizen = simulation.citizens[self.agent_id]
         location = citizen.location
+        step = simulation.steps + 1
         return {
-            "step": simulation.steps + 1,
+            "step": step,
+            "current_participation": simulation.participation,
+            "reference_step_participation": simulation.reference_participation_at(step),
+            "reference_final_participation": simulation.reference_final_participation,
             "self": {
                 "location": location,
                 "active": citizen.active,
@@ -222,8 +232,12 @@ class PoliceAgent(SimulationAgent):
 
     def observation(self) -> dict[str, object]:
         simulation = self.simulation
+        step = simulation.steps + 1
         return {
-            "step": simulation.steps + 1,
+            "step": step,
+            "current_participation": simulation.participation,
+            "reference_step_participation": simulation.reference_participation_at(step),
+            "reference_final_participation": simulation.reference_final_participation,
             "self": {
                 "location": self.location,
                 "active": None,
@@ -258,9 +272,7 @@ class ModelControlledAgent(SimulationAgent):
         simulation = self.simulation
         # Ordinary random slots are addressed by identity and purpose, not consumed here.
         sessions, runtime = simulation.sessions, simulation.runtime
-        if sessions is None:
-            return self.fallback_action()  # Null policy: every turn takes the fallback action.
-        assert runtime is not None
+        assert sessions is not None and runtime is not None
         # A turn-start snapshot; later posts appear only through the board tools.
         view = {
             **self.observation(),

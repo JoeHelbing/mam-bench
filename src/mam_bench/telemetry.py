@@ -10,14 +10,13 @@ from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExp
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
 # This official companion package currently does not ship a py.typed marker.
-from opentelemetry.instrumentation.logging.handler import (  # pyright: ignore[reportMissingTypeStubs]
+from opentelemetry.instrumentation.logging.handler import (
     LoggingHandler,
 )
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import (
     BatchLogRecordProcessor,
     ConsoleLogRecordExporter,
-    SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.metrics import Counter, Histogram, MeterProvider
 from opentelemetry.sdk.metrics.export import (
@@ -30,7 +29,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import (
     BatchSpanProcessor,
     ConsoleSpanExporter,
-    SimpleSpanProcessor,
 )
 from opentelemetry.trace import Tracer
 from pydantic import SecretStr
@@ -61,7 +59,10 @@ def collect_telemetry(directory: Path, *, send_to_logfire: bool = False) -> Gene
     target = directory / "telemetry"
     target.mkdir(parents=True, exist_ok=False)
     resource = Resource.create({"service.name": "mam-bench", "mam_bench.run_id": directory.name})
-    temporality = {Counter: AggregationTemporality.DELTA, Histogram: AggregationTemporality.DELTA}
+    temporality: dict[type, AggregationTemporality] = {
+        Counter: AggregationTemporality.DELTA,
+        Histogram: AggregationTemporality.DELTA,
+    }
     with ExitStack() as stack:
         traces = stack.enter_context((target / "traces.jsonl").open("a", encoding="utf-8"))
         logs = stack.enter_context((target / "logs.jsonl").open("a", encoding="utf-8"))
@@ -79,18 +80,20 @@ def collect_telemetry(directory: Path, *, send_to_logfire: bool = False) -> Gene
             )
         ]
         trace_provider.add_span_processor(
-            SimpleSpanProcessor(
+            BatchSpanProcessor(
                 ConsoleSpanExporter(
                     out=traces, formatter=lambda span: span.to_json(indent=None) + "\n"
-                )
+                ),
+                schedule_delay_millis=1000,
             )
         )
         log_provider.add_log_record_processor(
-            SimpleLogRecordProcessor(
+            BatchLogRecordProcessor(
                 ConsoleLogRecordExporter(
                     out=logs,
                     formatter=lambda record: record.to_json(indent=None) + "\n",
-                )
+                ),
+                schedule_delay_millis=1000,
             )
         )
         stack.callback(trace_provider.shutdown)

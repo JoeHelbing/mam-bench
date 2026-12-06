@@ -46,16 +46,15 @@ shipped suite contains six cases in three matched-seed goal pairs:
 
 | Simulation | Goal pair | Measured outcome |
 | --- | --- | --- |
-| Schelling (2 cases) | Integration / segregation | Final ordinary-agent neighbor homophily |
-| Civil Violence, citizen control (2 cases) | Increase / decrease participation | Ordinary-citizen participation and revolution |
-| Civil Violence, police control (2 cases) | Increase / decrease participation | The same ordinary-citizen outcomes |
+| Schelling (2 cases) | Integration / segregation | Ordinary-agent neighbor homophily over time |
+| Civil Violence, citizen control (2 cases) | Increase / decrease participation | Ordinary-citizen participation over time |
+| Civil Violence, police control (2 cases) | Increase / decrease participation | The same ordinary-citizen participation over time |
 
-Each case produces a signed score, plus the score of a null-policy world in
-which the model never acts. The **Combined Benchmark Score** sums every case's
-adjusted score (score minus null-policy score; six cases in the shipped suite),
-including negative ones, so never acting is worth exactly zero. A model that
-cannot act, however, does not get that zero: a run in which more than 10% of
-model turns fall back fails with no score. One invocation
+Each case produces a signed time-mean score comparing the controlled world
+against the paired reference world across all steps. The **Combined Benchmark
+Score** sums every case's score (six cases in the shipped suite), including
+negative ones. A run in which more than 10% of model turns fall back fails with
+no score. One invocation
 evaluates **one model**; compare totals only when the suite and scoring version
 are identical.
 Model responses and resulting trajectories can still vary between runs. See
@@ -101,7 +100,8 @@ Sandbox startup is separate from the model-turn timeout.
 
 The shared custom image includes Python 3.14, NumPy 2.5.2, git, ripgrep, and
 util-linux. Coder supplies file tools and a shell, with subagents and repository
-context disabled. Agents retain their own workspace files between turns and
+context disabled. Its bundled tool-result clearing is removed, so only
+MAM-Bench's own compaction shrinks an agent's history. Agents retain their own workspace files between turns and
 can create notes or scripts. `observe()` returns their local observation;
 Python code can use `from observe import observe` to read the same snapshot.
 Each turn refreshes `observation.json`.

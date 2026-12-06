@@ -79,6 +79,9 @@ class MainTests(SandboxTestCase):
             text = output.getvalue()
             self.assertIn("Case 1:", text)
             self.assertIn("Case 2:", text)
+            self.assertIn("score=", text)
+            self.assertNotIn("null=", text)
+            self.assertNotIn("adjusted=", text)
             self.assertIn('"seed":7', text)
             self.assertIn('"objective":"increase"', text)
             self.assertIn("Combined Benchmark Score:", text)
@@ -88,7 +91,14 @@ class MainTests(SandboxTestCase):
                 self.assertTrue((run / "telemetry" / f"{signal}.jsonl").read_text())
             for case in (run / "cases").iterdir():
                 self.assertFalse(
-                    {"agent-messages", "agent-streams", "provider-streams", "message-board.jsonl"}
+                    {
+                        "agent-messages",
+                        "agent-streams",
+                        "provider-streams",
+                        "message-board.jsonl",
+                        "null.jsonl",
+                        "null-outcome.json",
+                    }
                     & {path.name for path in case.iterdir()}
                 )
 

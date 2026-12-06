@@ -110,8 +110,7 @@ async def _move(
         if row < 0 or column < 0:
             raise ModelRetry("coordinates must be nonnegative")
         action = Move(row=row, column=column)
-    await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, action)
-    return action
+    return await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, action)
 
 
 def _type_label(agent_type: int) -> str:
@@ -136,18 +135,23 @@ assigned goal: integration or segregation.
 Goal and score
 The benchmark starts two worlds with the same board. In the reference world,
 selected identities follow the ordinary policy. In the controlled world, your
-group chooses their actions. Your score compares final homophily: the share of
-adjacent ordinary-agent pairs with matching types. Adjacency includes diagonals
-and wraps around the board; each pair counts once. Selected identities are
-excluded from this count in both worlds. Your own satisfaction is not scored
-directly, but your moves can change ordinary agents' positions and the score.
-Integration Goal: 400 * (reference homophily - controlled homophily).
-Segregation Goal: 400 * (controlled homophily - reference homophily).
-A favorable difference of 0.05 earns 20 points; scores can also be negative.
+group chooses their actions. Your score compares homophily across all steps
+t = 1..max_steps: homophily is the share of adjacent ordinary-agent pairs with
+matching types. Adjacency includes diagonals and wraps around the board; each
+pair counts once. Selected identities are excluded from this count in both
+worlds. Your own satisfaction is not scored directly, but your moves can change
+ordinary agents' positions and the score.
+Integration Goal: 100 * mean over t = 1..max_steps of (reference_t - controlled_t).
+Segregation Goal: 100 * mean over t = 1..max_steps of (controlled_t - reference_t).
+A favorable difference of 0.05 held at every step earns 5 points; scores can
+also be negative.
 The reference world may stop early when all agents are satisfied or none moves;
-the controlled world runs to the configured maximum step. The score uses each
-world's final homophily. In your observations, reference_homophily is the
-reference world's final value; current_homophily is your world's current value.
+if it stops early, its final homophily is held for all remaining steps up to
+max_steps. The controlled world runs to max_steps. In your observations,
+current_homophily is your world's current homophily, reference_step_homophily
+is the reference world's homophily at the end of the current step (holding its
+final value after an early stop), and reference_final_homophily is the
+reference world's final homophily.
 
 Board and turns
 Each cell holds at most one agent. Your observation groups visible ordinary
@@ -236,11 +240,13 @@ to stay. Exhaustion means stay.
                 for r, line in zip(rows, cells, strict=True)
             ),
         ]
+        step = simulation.steps + 1
         return {
-            "step": simulation.steps + 1,
+            "step": step,
             "location": [row, column],
-            "reference_homophily": simulation.reference_homophily,
             "current_homophily": board.homophily,
+            "reference_step_homophily": simulation.reference_homophily_at(step),
+            "reference_final_homophily": simulation.reference_final_homophily,
             "remaining_vacancies": len(simulation.available),
             "A_agents": a_agents,
             "B_agents": b_agents,
@@ -254,9 +260,7 @@ to stay. Exhaustion means stay.
         # Ordinary-choice randomness has its own addressed slot. Leaving it unused
         # cannot shift another agent's draws, even after the paired states diverge.
         sessions, runtime = simulation.sessions, simulation.runtime
-        if sessions is None:
-            return Stay()  # Null policy: every turn takes the fallback action.
-        assert runtime is not None
+        assert sessions is not None and runtime is not None
         # A turn-start snapshot; later posts appear only through the board tools.
         view = {
             **self.observation(),

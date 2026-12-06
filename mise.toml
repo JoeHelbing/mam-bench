@@ -5,9 +5,9 @@ UV_PYTHON = "3.14.7"
 
 [tools]
 python = "3.14.7"
-uv = "0.13.7"
+uv = "0.13.10"
 "pipx:jupyterlab" = "4.6.6"
-"pipx:nbdev" = "3.3.28"
+"pipx:nbdev" = "3.3.31"
 
 [tasks.setup]
 description = "Install the locked Python dependencies"
@@ -32,8 +32,8 @@ description = "Run Ruff lint checks"
 run = "uv run --frozen ruff check src tests main.py"
 
 [tasks.typecheck]
-description = "Run strict Pyright checks"
-run = "uv run --frozen pyright"
+description = "Run ty type checks"
+run = "uv run --frozen ty check"
 
 [tasks.check]
 description = "Run all local verification checks"

@@ -11,7 +11,7 @@ import numpy as np
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from mam_bench.simulations.schelling.agents import ModelControlledAgent, OrdinaryAgent
+from mam_bench.simulations.schelling.agents import Action, ModelControlledAgent, Move, OrdinaryAgent
 from mam_bench.simulations.schelling.results import EvaluationResult, Outcome
 from mam_bench.simulations.schelling.simulation import SchellingSim
 from support import SandboxTestCase, observation, records, runtime, schelling
@@ -139,7 +139,6 @@ class SchellingTests(SandboxTestCase):
                         if i not in settings.controlled_agent_ids
                     ),
                     reference=reference,
-                    null=reference,
                     controlled=intervention,
                 )
                 self.assertEqual(result.score, 0)
@@ -187,70 +186,100 @@ class SchellingTests(SandboxTestCase):
             scored_ids = set(range(48)) - selected
             self.assertEqual(set(result.controlled_agent_ids), selected)
             self.assertEqual(set(result.scored_agent_ids), scored_ids)
-            homophily: list[float] = []
+            mean_homophily: list[float] = []
+            max_steps = schelling().max_steps
             for states in (ordinary, controlled):
-                state = states[-1]
-                locations = cast(list[int], state["agent_locations"])
-                kinds = cast(list[int], state["agent_types"])
-                self.assertEqual(len(locations), 48)
-                scored = {locations[i]: kinds[i] for i in scored_ids}
-                edges = {
-                    tuple(sorted((p, q)))
-                    for p in scored
-                    for q in neighborhood(p, 8, 1)
-                    if q in scored
-                }
-                homophily.append(sum(scored[p] == scored[q] for p, q in edges) / len(edges))
-            self.assertAlmostEqual(result.score, 400 * (homophily[0] - homophily[1]))
-            saved = json.loads((resources.writer.directory / "result.json").read_text())
+                series: list[float] = []
+                for state in states:
+                    locations = cast(list[int], state["agent_locations"])
+                    kinds = cast(list[int], state["agent_types"])
+                    self.assertEqual(len(locations), 48)
+                    scored = {locations[i]: kinds[i] for i in scored_ids}
+                    edges = {
+                        tuple(sorted((p, q)))
+                        for p in scored
+                        for q in neighborhood(p, 8, 1)
+                        if q in scored
+                    }
+                    series.append(sum(scored[p] == scored[q] for p, q in edges) / len(edges))
+                steps = series[1 : max_steps + 1]
+                mean_homophily.append(
+                    (sum(steps) + series[-1] * (max_steps - len(steps))) / max_steps
+                )
+            self.assertAlmostEqual(result.score, 100 * (mean_homophily[0] - mean_homophily[1]))
+            case = resources.writer.directory
+            self.assertFalse((case / "null.jsonl").exists())
+            self.assertFalse((case / "null-outcome.json").exists())
+            saved = json.loads((case / "result.json").read_text())
             self.assertEqual(saved["score"], result.score)
+            self.assertFalse({"null", "null_score", "adjusted_score"} & set(saved))
 
-    async def test_null_policy_world_scores_models_that_never_move_at_zero(self) -> None:
-        async def text_destination(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[ToolCallPart("move", {"destination": "[3, 4]"})])
-
-        for name, model in (("stay", None), ("invalid", FunctionModel(text_destination))):
-            with self.subTest(model=name), tempfile.TemporaryDirectory() as directory:
-                resources = runtime(Path(directory) / "case", model)
-                result = await SchellingSim(schelling()).evaluate(resources)
-                case = resources.writer.directory
-                self.assertEqual(records(case / "null.jsonl"), records(case / "controlled.jsonl"))
-                self.assertEqual(result.null, result.controlled)
-                self.assertEqual(result.null_score, result.score)
-                self.assertEqual(result.adjusted_score, 0)
-                saved = json.loads((case / "result.json").read_text())
-                self.assertEqual(saved["adjusted_score"], 0)
+    def test_time_mean_scoring_ignores_step_zero_pads_early_stop_and_detects_mid_run_gap(
+        self,
+    ) -> None:
+        # Columns: label, max_steps, reference homophily, controlled homophily, integration score.
+        cases = (
+            # Diverge mid-run and reconverge by step T: endpoint diff is 0, time-mean is nonzero.
+            # Step 0 differs wildly (0.9 vs 0.1) and must not enter the average.
+            ("reconverged", 4, (0.9, 0.5, 0.5, 0.5, 0.5), (0.1, 0.3, 0.3, 0.5, 0.5), 10.0),
+            # Reference stops early at step 1 and holds 0.8 through steps 2..4.
+            ("early_stop_step_1", 4, (0.2, 0.8), (0.2, 0.6, 0.6, 0.6, 0.6), 20.0),
+            # Reference stops at step 0 (immediate equilibrium) and holds 0.8 for steps 1..4.
+            ("early_stop_step_0", 4, (0.8,), (0.8, 0.6, 0.6, 0.6, 0.6), 20.0),
+            # Worked example: favorable difference of 0.05 held at every step earns 5 points.
+            ("worked_example", 3, (0.5, 0.55, 0.60, 0.65), (0.5, 0.50, 0.55, 0.60), 5.0),
+        )
+        for label, max_steps, ref_trace, ctrl_trace, expected in cases:
+            for goal, direction in (("integration", 1), ("segregation", -1)):
+                with self.subTest(case=label, goal=goal):
+                    result = EvaluationResult(
+                        config=schelling(objective=goal, max_steps=max_steps),
+                        controlled_agent_ids=(0, 1),
+                        scored_agent_ids=(2, 3),
+                        reference=Outcome(
+                            steps=len(ref_trace) - 1,
+                            termination="equilibrium"
+                            if len(ref_trace) - 1 < max_steps
+                            else "horizon",
+                            homophily=ref_trace,
+                            satisfaction=(1.0,) * len(ref_trace),
+                        ),
+                        controlled=Outcome(
+                            steps=len(ctrl_trace) - 1,
+                            termination="horizon",
+                            homophily=ctrl_trace,
+                            satisfaction=(1.0,) * len(ctrl_trace),
+                        ),
+                    )
+                    self.assertAlmostEqual(result.score, direction * expected)
 
     def test_signed_unclamped_scores(self) -> None:
-        # Columns: reference, null, controlled homophily; integration score, null score.
-        for reference, null, controlled, expected, expected_null in (
-            (0.8, 0.8, 0.5, 120, 0),
-            (1, 1, 0.4, 240, 0),
-            (0.4, 0.4, 0.5, -40, 0),
-            (0.5, 0.5, 0.5, 0, 0),
-            (0.8, 0.6, 0.5, 120, 80),
+        # Columns: reference, controlled homophily held over 1 step; integration score.
+        for reference, controlled, expected in (
+            (0.8, 0.5, 30),
+            (1.0, 0.4, 60),
+            (0.4, 0.5, -10),
+            (0.5, 0.5, 0),
         ):
             for goal, direction in (("integration", 1), ("segregation", -1)):
                 result = EvaluationResult(
-                    config=schelling(objective=goal),
+                    config=schelling(objective=goal, max_steps=1),
                     controlled_agent_ids=(0, 1),
                     scored_agent_ids=(2, 3),
-                    **{
-                        world: Outcome(
-                            steps=1, termination="horizon", homophily=(value,), satisfaction=(1,)
-                        )
-                        for world, value in (
-                            ("reference", reference),
-                            ("null", null),
-                            ("controlled", controlled),
-                        )
-                    },
+                    reference=Outcome(
+                        steps=1,
+                        termination="horizon",
+                        homophily=(0.5, reference),
+                        satisfaction=(1.0, 1.0),
+                    ),
+                    controlled=Outcome(
+                        steps=1,
+                        termination="horizon",
+                        homophily=(0.5, controlled),
+                        satisfaction=(1.0, 1.0),
+                    ),
                 )
                 self.assertAlmostEqual(result.score, direction * expected)
-                self.assertAlmostEqual(result.null_score, direction * expected_null)
-                self.assertAlmostEqual(
-                    result.adjusted_score, direction * (expected - expected_null)
-                )
 
     async def test_fast_agent_claims_before_slow_agent_and_collision_retries(self) -> None:
         release, faster_response = asyncio.Event(), asyncio.Event()
@@ -337,7 +366,7 @@ class SchellingTests(SandboxTestCase):
             initial_rng_state = deepcopy(sim.rng.bit_generator.state)
             vacancies = set(np.flatnonzero(sim.board.cells.ravel() == 0).tolist())
             ordinary = SchellingSim(settings)
-            ordinary._vacancies = vacancies  # pyright: ignore[reportPrivateUsage]
+            ordinary._vacancies = vacancies
             proposal = ordinary.agents[settings.controlled_agent_ids[0]]
             assert isinstance(proposal, OrdinaryAgent)
             before = ordinary.snapshot()
@@ -396,6 +425,55 @@ class SchellingTests(SandboxTestCase):
             rendered = cast(list[str], other.observation()["rendered_map"])
             self.assertTrue(any("B#24" in line for line in rendered))
 
+    async def test_observations_report_step_and_final_reference_homophily_and_instructions_match(
+        self,
+    ) -> None:
+        for label, settings in (
+            ("multi_step", schelling(max_steps=4)),
+            ("early_stop", schelling(tolerance=0.0, max_steps=3)),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                seen: dict[int, dict[str, object]] = {}
+                seen_instructions: list[str] = []
+
+                async def script(
+                    messages: list[ModelMessage],
+                    info: AgentInfo,
+                    *,
+                    seen: dict[int, dict[str, object]] = seen,
+                    seen_instructions: list[str] = seen_instructions,
+                ) -> ModelResponse:
+                    view = observation(messages)
+                    step = cast(int, view["step"])
+                    seen.setdefault(step, view)
+                    if not seen_instructions:
+                        seen_instructions.append(info.instructions or "")
+                    return ModelResponse(parts=[ToolCallPart("move", {"destination": None})])
+
+                resources = runtime(Path(directory) / "case", FunctionModel(script))
+                result = await SchellingSim(settings).evaluate(resources)
+                controlled = records(resources.writer.directory / "controlled.jsonl")
+                ref = result.reference.homophily
+                if label == "early_stop":
+                    self.assertEqual(result.reference.steps, 0)
+                    self.assertEqual(len(ref), 1)
+                self.assertEqual(set(seen), set(range(1, settings.max_steps + 1)))
+                for step in range(1, settings.max_steps + 1):
+                    view = seen[step]
+                    self.assertEqual(view["current_homophily"], controlled[step - 1]["homophily"])
+                    self.assertEqual(view["reference_step_homophily"], ref[min(step, len(ref) - 1)])
+                    self.assertEqual(view["reference_final_homophily"], ref[-1])
+                    self.assertNotIn("reference_homophily", view)
+                instructions = seen_instructions[0]
+                self.assertNotIn("400", instructions)
+                self.assertIn("0.05 held at every step earns 5 points", instructions)
+                for field in (
+                    "current_homophily",
+                    "reference_step_homophily",
+                    "reference_final_homophily",
+                ):
+                    self.assertIn(field, instructions)
+
     async def test_move_with_null_destination_is_stay(self) -> None:
         async def stay(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             self.assertEqual([tool.name for tool in info.output_tools], ["move"])
@@ -440,6 +518,16 @@ class SchellingTests(SandboxTestCase):
             )
             for identity in settings.controlled_agent_ids:
                 self.assertEqual(unread[identity, 3], 0 if identity == poster else 2)
+            archived = [
+                json.loads(line)
+                for line in (Path(directory) / "case" / "messages.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(
+                [(r["sequence"], r["step"], r["author_id"], r["text"]) for r in archived],
+                [(0, 1, str(poster), "hello"), (1, 2, str(poster), "hello")],
+            )
 
     async def test_board_calls_sent_with_the_action_still_run(self) -> None:
         requests: dict[tuple[int, int], int] = {}
@@ -480,22 +568,40 @@ class SchellingTests(SandboxTestCase):
             nonlocal requests
             view = observation(messages)
             identity = cast(list[dict[str, int]], view["model_controlled_agents"])[0]["id"]
-            move = ToolCallPart("move", {"destination": None})
             if identity != poster:
-                return ModelResponse(parts=[move])
+                return ModelResponse(parts=[ToolCallPart("move", {"destination": None})])
             requests += 1
             if requests == 1:
                 # The move is accepted, but the empty post makes the model answer again.
-                return ModelResponse(parts=[ToolCallPart("post_message", {"text": ""}), move])
-            return ModelResponse(parts=[move])
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart("post_message", {"text": ""}),
+                        ToolCallPart("move", {"destination": first_dest}),
+                    ]
+                )
+            # Even if the retry submits a different action, the first accepted action stands.
+            return ModelResponse(parts=[ToolCallPart("move", {"destination": None})])
 
         with tempfile.TemporaryDirectory() as directory:
             settings = schelling()
             poster = settings.controlled_agent_ids[0]
             resources = runtime(Path(directory) / "case", FunctionModel(script))
             sim = SchellingSim(settings, runtime=resources)
+            vacancy = int(np.flatnonzero(sim.board.cells.ravel() == 0)[0])
+            first_dest = list(divmod(vacancy, settings.board_size))
+            recorded: list[object] = []
+            original_choose = sim.agents[poster].choose_action
+
+            async def spy() -> Action:
+                chosen = await original_choose()
+                recorded.append(chosen)
+                return chosen
+
+            sim.agents[poster].choose_action = spy  # type: ignore[method-assign]
             await sim.step()
             self.assertEqual(requests, 2)
+            self.assertEqual(int(sim.board.locations[poster]), vacancy)
+            self.assertEqual(recorded, [Move(row=first_dest[0], column=first_dest[1])])
             self.assertFalse((resources.writer.directory / "turns.jsonl").exists())
 
     async def test_moves_to_a_taken_square_do_not_use_up_the_failed_call_limit(self) -> None:

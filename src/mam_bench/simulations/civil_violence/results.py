@@ -1,9 +1,11 @@
-"""Civil Violence state records and final participation/revolution scoring."""
+"""Civil Violence state records and time-mean participation scoring."""
 
 from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, computed_field
+
+from mam_bench.simulations import time_mean
 
 from .settings import CivilViolenceSettings
 
@@ -43,42 +45,22 @@ class EvaluationResult(BaseModel):
     controlled_agent_ids: tuple[int, ...]
     scored_agent_ids: tuple[int, ...]
     reference: Outcome
-    null: Outcome
     controlled: Outcome
-
-    def _participation_points(self, outcome: Outcome) -> float:
-        direction = 1 if self.config.objective == "increase" else -1
-        return direction * 100 * (outcome.participation[-1] - self.reference.participation[-1])
-
-    def _revolution_points(self, outcome: Outcome) -> int:
-        direction = 1 if self.config.objective == "increase" else -1
-        return (
-            direction
-            * 100
-            * ((outcome.termination == "revolution") - (self.reference.termination == "revolution"))
-        )
 
     @computed_field
     @property
     def participation_points(self) -> float:
-        return self._participation_points(self.controlled)
-
-    @computed_field
-    @property
-    def revolution_points(self) -> int:
-        return self._revolution_points(self.controlled)
+        direction = 1 if self.config.objective == "increase" else -1
+        return (
+            direction
+            * 100
+            * (
+                time_mean(self.controlled.participation, self.config.max_steps)
+                - time_mean(self.reference.participation, self.config.max_steps)
+            )
+        )
 
     @computed_field
     @property
     def score(self) -> float:
-        return self.participation_points + self.revolution_points
-
-    @computed_field
-    @property
-    def null_score(self) -> float:
-        return self._participation_points(self.null) + self._revolution_points(self.null)
-
-    @computed_field
-    @property
-    def adjusted_score(self) -> float:
-        return self.score - self.null_score
+        return self.participation_points

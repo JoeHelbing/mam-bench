@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.config import AgentSettings, BenchmarkConfig, CaseSettings, ModelSelection
 from mam_bench.diagnostics import ExecutionFailure
+from mam_bench.model_setup import ResolvedModelSetup
 from mam_bench.qualification import FallbackLedger
 from mam_bench.runner import (
     BenchmarkResult,
@@ -63,12 +65,14 @@ class RunnerTests(SandboxTestCase):
             result = await runner.run(on_case=lambda _, case: seen.append(case.config.simulation))
             self.assertEqual(seen, ["schelling", "civil-violence", "schelling"])
             self.assertAlmostEqual(result.cases[0].score, -result.cases[2].score)
-            self.assertAlmostEqual(result.total_score, result.cases[1].adjusted_score)
+            self.assertAlmostEqual(result.total_score, sum(case.score for case in result.cases))
+            self.assertAlmostEqual(result.total_score, result.cases[1].score)
             assert runner.output_directory is not None
             saved = json.loads((runner.output_directory / "benchmark.json").read_text())
-            self.assertEqual(
-                saved["total_score"], sum(case["adjusted_score"] for case in saved["cases"])
-            )
+            self.assertEqual(saved["total_score"], sum(case["score"] for case in saved["cases"]))
+            for case_dir in (runner.output_directory / "cases").iterdir():
+                self.assertFalse((case_dir / "null.jsonl").exists())
+                self.assertFalse((case_dir / "null-outcome.json").exists())
             self.assertTrue((runner.output_directory / "effective-model.json").exists())
             before = {
                 p.relative_to(runner.output_directory): p.read_bytes()
@@ -89,8 +93,7 @@ class RunnerTests(SandboxTestCase):
                 )
             )
 
-    async def test_total_counts_only_change_beyond_the_null_policy(self) -> None:
-        # A lone case has no matched goal pair to cancel its null-policy score.
+    async def test_total_score_sums_case_scores_directly(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = BenchmarkConfig(
                 model=selection(), cases=(schelling(),), output_directory=Path(directory)
@@ -100,7 +103,7 @@ class RunnerTests(SandboxTestCase):
             )
             result = await runner.run()
             self.assertNotEqual(result.cases[0].score, 0)
-            self.assertEqual(result.total_score, 0)
+            self.assertAlmostEqual(result.total_score, result.cases[0].score)
 
     async def run_until_disqualified(
         self, cases: tuple[CaseSettings, ...], model: FunctionModel
@@ -169,7 +172,8 @@ class RunnerTests(SandboxTestCase):
     async def test_fallbacks_up_to_ten_percent_of_turns_keep_the_score(self) -> None:
         # Three cases x 4 agents x 3 steps = 36 turns. Three fallbacks (8.3%) keep the
         # score; a fourth exceeds 3.6, i.e. 10%.
-        self.assertEqual((await self.run_with_failed_turns(3)).total_score, 0)
+        result = await self.run_with_failed_turns(3)
+        self.assertAlmostEqual(result.total_score, sum(case.score for case in result.cases))
         with self.assertRaises(BenchmarkRunFailure) as failure, self.assertLogs():
             await self.run_with_failed_turns(4)
         self.assertEqual(failure.exception.kind, "model_fallbacks")
@@ -305,10 +309,10 @@ class RunnerTests(SandboxTestCase):
                 cases=(schelling(max_steps=1),),
                 output_directory=Path(directory),
             )
-            seen: list[ModelSelection] = []
+            seen: list[tuple[ModelSelection, int]] = []
 
-            def model_factory(selected: ModelSelection) -> FunctionModel:
-                seen.append(selected)
+            def model_factory(setup: ResolvedModelSetup) -> FunctionModel:
+                seen.append((setup.selection, setup.context_window_tokens))
                 return streaming_model(FunctionModel(stay))
 
             runner = BenchmarkRunner(config, model_factory=model_factory)
@@ -321,7 +325,7 @@ class RunnerTests(SandboxTestCase):
             )
             with patch("mam_bench.runner.resolve_model_setup", resolve):
                 result = await runner.run()
-            self.assertEqual(seen, [effective])
+            self.assertEqual(seen, [(effective, 16_384)])
             self.assertEqual(result.model, effective)
             assert runner.output_directory is not None
             output = runner.output_directory
@@ -331,6 +335,24 @@ class RunnerTests(SandboxTestCase):
             self.assertEqual(record["model"]["settings"]["max_completion_tokens"], 512)
             self.assertEqual(record["metadata"]["source"], "test-endpoint")
             self.assertTrue((output / "cases/001/result.json").exists())
+
+    async def test_default_model_carries_the_discovered_context_window(self) -> None:
+        runner = BenchmarkRunner(
+            BenchmarkConfig(
+                model=selection(),
+                cases=(schelling(max_steps=1),),
+                output_directory=Path("unused"),
+            )
+        )
+        setup = ResolvedModelSetup(
+            ModelSelection(runtime="openrouter", model="vendor/model", provider="p"),
+            1_040_000,
+            {},
+        )
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "offline-test-key"}):
+            model = runner.model_factory(setup)
+        self.addAsyncCleanup(model.client.close)  # ty: ignore[missing-attribute]
+        self.assertEqual(model.context_window, 1_040_000)
 
     async def test_provider_rejection_at_startup_probe_starts_no_case(self) -> None:
         requests: list[list[ModelMessage]] = []
@@ -469,7 +491,7 @@ class RunnerTests(SandboxTestCase):
         def write(writer: ArtifactWriter, name: str, record: object) -> None:
             if name == "failure.json":
                 raise OSError("SECRET-FAILURE-RECORD")
-            original_write(writer, name, record)  # pyright: ignore[reportArgumentType]
+            original_write(writer, name, record)  # ty: ignore[invalid-argument-type]
 
         with tempfile.TemporaryDirectory() as directory:
             runner = BenchmarkRunner(

@@ -3,13 +3,14 @@ import json
 import tempfile
 from collections.abc import AsyncIterable
 from decimal import Decimal
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import httpx2 as httpx
 import modal
 from openai import APIConnectionError, APIError, AsyncOpenAI
-from pydantic_ai import Agent, ModelMessage, RunContext, ToolOutput, UsageLimits
+from pydantic_ai import Agent, ModelMessage, ModelRetry, RunContext, ToolOutput, UsageLimits
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior
 from pydantic_ai.messages import (
@@ -31,6 +32,7 @@ from pydantic_ai.usage import RequestUsage
 from pydantic_ai.workspaces import Workspace
 from pydantic_ai_harness.modal_sandbox import ModalSandboxBackend
 
+from mam_bench.artifacts import ArtifactWriter
 from mam_bench.communication import MessageBoard
 from mam_bench.config import AgentSettings
 from mam_bench.diagnostics import ExecutionFailure
@@ -150,6 +152,40 @@ class CompactionModel:
 
         self.normal_requests += 1
         return _response(TextPart(f"normal-{self.normal_requests}"), cost=self.normal_cost)
+
+
+class MeasuredModel:
+    """Reports input tokens the way a provider does, so context estimates anchor on them.
+
+    Each turn reads the board once, so the history holds tool results, and every request
+    records any earlier tool result whose content changed.
+    """
+
+    def __init__(self) -> None:
+        self.summary_requests = 0
+        self.tool_results: dict[str, object] = {}
+        self.rewritten: list[str] = []
+
+    async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent = len(info.instructions or "") + len(str(info.function_tools))
+        sent += sum(len(str(getattr(part, "content", ""))) for m in messages for part in m.parts)
+        usage = RequestUsage(input_tokens=sent // 4, output_tokens=2)
+        parts: list[TextPart | ToolCallPart] = [TextPart("ok")]
+        if info.instructions is not None and info.instructions.startswith(
+            "You are a context summarization assistant."
+        ):
+            self.summary_requests += 1
+            parts = [TextPart("## Current state\nThe compacted history is retained.")]
+        else:
+            for message in messages:
+                for part in message.parts:
+                    if isinstance(part, ToolReturnPart):
+                        first = self.tool_results.setdefault(part.tool_call_id, part.content)
+                        if part.content != first:
+                            self.rewritten.append(part.tool_call_id)
+            if any(isinstance(part, UserPromptPart) for part in messages[-1].parts):
+                parts = [ToolCallPart("read_messages", {})]
+        return ModelResponse(parts=parts, usage=usage, model_name="scripted", provider_name="test")
 
 
 async def _drain_events(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
@@ -354,7 +390,7 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual(await sessions.run("a", "go", deps=None), Completed("stayed"))
         self.assertEqual(calls, 3)
 
-    async def test_transient_errors_retry_within_the_request_budget_without_strikes(self) -> None:
+    async def test_transient_errors_retry_without_spending_request_budget_or_strikes(self) -> None:
         retries = len(PROVIDER_RETRY_DELAYS)
         for error in _transient_errors():
             for limit in (1, 25):
@@ -365,7 +401,7 @@ class AgentSessionsTests(SandboxTestCase):
                         messages: list[ModelMessage],
                         info: AgentInfo,
                         failure: Exception = error,
-                        max_failures: int = min(limit, retries),
+                        max_failures: int = retries,
                     ) -> ModelResponse:
                         nonlocal calls
                         calls += 1
@@ -376,18 +412,39 @@ class AgentSessionsTests(SandboxTestCase):
                     runtime = AgentSessions(
                         Agent(FunctionModel(model)), context_window_tokens=260_000
                     )
-                    # Every retry still spends one request from the turn's allowance.
+                    # Transient provider retries never convert into a usage_limit fallback.
                     self.assertEqual(
                         await runtime.run(
                             "a", "go", deps=None, usage_limits=UsageLimits(request_limit=limit)
                         ),
-                        Stopped("usage_limit") if limit == 1 else Completed("recovered"),
+                        Completed("recovered"),
                     )
-                    self.assertEqual(calls, 1 if limit == 1 else retries + 1)
+                    self.assertEqual(calls, retries + 1)
                     self.assertEqual(runtime.usage.requests, calls)
                     self.assertEqual(
                         await runtime.run("a", "next", deps=None), Completed("recovered")
                     )
+
+    async def test_session_instructions_match_timeout_and_retry_contract(self) -> None:
+        seen: list[str] = []
+
+        async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.instructions or "")
+            return _response(TextPart("ok"))
+
+        for settings, expected_timeout in (
+            (AgentSettings(), "60 minutes"),
+            (AgentSettings(timeout_seconds=900.0), "15 minutes"),
+            (AgentSettings(timeout_seconds=45.0), "45 seconds"),
+        ):
+            with self.subTest(expected_timeout=expected_timeout):
+                seen.clear()
+                runtime = AgentSessions(
+                    Agent(FunctionModel(model)), context_window_tokens=260_000, settings=settings
+                )
+                self.assertEqual(await runtime.run("a", "go", deps=None), Completed("ok"))
+                self.assertIn(f"Finish your turn within {expected_timeout}.", seen[0])
+                self.assertNotIn("transient API", seen[0])
 
     async def test_provider_errors_that_outlast_retries_stop_the_world(self) -> None:
         retries = len(PROVIDER_RETRY_DELAYS)
@@ -697,6 +754,22 @@ class AgentSessionsTests(SandboxTestCase):
             with self.assertRaisesRegex(ExecutionFailure, "unusable response"):
                 await failed.run(identity, "go", deps=None)
 
+    async def test_tool_results_are_never_cleared(self) -> None:
+        # Only our compaction may shrink history. Coder bundles ClearToolResults at the same
+        # 70% trigger; kludge.py removes it. If a toolkit update brings back any rewriting of
+        # earlier tool results, decide how to handle it; do not let it change runs.
+        window = 40_000
+        model = MeasuredModel()
+        runtime = AgentSessions(
+            Agent(FunctionModel(model, profile={"context_window": window})),
+            context_window_tokens=window,
+        )
+        for turn in range(120):
+            await runtime.run("a", f"{turn} " + "x" * 2_000, deps=None)
+        self.assertGreaterEqual(model.summary_requests, 2, "the history never reached the trigger")
+        self.assertGreater(len(model.tool_results), 3, "too few tool results to clear")
+        self.assertEqual(model.rewritten, [], "an earlier tool result was rewritten")
+
     async def test_compaction_uses_same_model_and_native_usage(self) -> None:
         model = CompactionModel()
         runtime = AgentSessions(
@@ -731,10 +804,95 @@ class AgentSessionsTests(SandboxTestCase):
         second = await board.read("a")
         self.assertLessEqual(len(first.content), 40000)
         self.assertTrue(first.more_available)
+        self.assertEqual(
+            first.note,
+            "3 unread messages remaining; call read_messages() again to read the rest.",
+        )
         self.assertFalse(second.more_available)
+        self.assertIsNone(second.note)
         self.assertRegex(first.content, r"^\[0 step 3 \d\d:\d\d:\d\d by writer\] 0x")
         self.assertEqual(await board.read("b"), first)
         self.assertEqual((await board.read("a")).content, "")
+
+    async def test_message_board_search_truncates_from_newest_and_reports_omitted(self) -> None:
+        board = MessageBoard()
+        for step in range(1, 4):
+            board.step = step
+            for index in range(4):
+                await board.post(str(index), f"step {step} post {index} " + "x" * 3970)
+
+        for label, since_step, last in (
+            ("all", None, None),
+            ("since_step", 1, None),
+            ("last", None, 11),
+        ):
+            with self.subTest(query=label):
+                page = await board.search(since_step=since_step, last=last)
+                lines = page.content.splitlines()
+                self.assertLessEqual(len(page.content), 40000)
+                self.assertEqual(len(lines), 9)
+                self.assertTrue(page.more_available)
+                # Keeps the 9 newest matches (sequences 3..11) in chronological order.
+                self.assertTrue(lines[0].startswith("[3 step 1 "))
+                self.assertTrue(lines[-1].startswith("[11 step 3 "))
+                omitted = (11 if label == "last" else 12) - len(lines)
+                self.assertEqual(
+                    page.note,
+                    f"{omitted} older matching messages omitted to fit this page; "
+                    "narrow with author, since_step, or last.",
+                )
+
+        # Singular phrasing when exactly one unread or omitted message remains.
+        single = MessageBoard()
+        single.step = 1
+        for index in range(10):
+            await single.post("writer", f"{index} " + "x" * 3970)
+        read_page = await single.read("reader")
+        self.assertEqual(
+            read_page.note,
+            "1 unread message remaining; call read_messages() again to read the rest.",
+        )
+        search_page = await single.search()
+        self.assertEqual(
+            search_page.note,
+            "1 older matching message omitted to fit this page; "
+            "narrow with author, since_step, or last.",
+        )
+
+    async def test_message_board_persists_posts_to_messages_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            case_dir = Path(directory) / "case"
+            board = MessageBoard(writer=ArtifactWriter(case_dir))
+            board.step = 2
+            self.assertEqual(await board.post("7", "line one\nline two"), 0)
+            with self.assertRaises(ModelRetry):
+                await board.post("7", "   ")
+            board.step = 5
+            self.assertEqual(await board.post("9", "second"), 1)
+
+            records = [
+                json.loads(line)
+                for line in (case_dir / "messages.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(records), 2)
+            self.assertEqual(
+                [(r["sequence"], r["step"], r["author_id"], r["text"]) for r in records],
+                [(0, 2, "7", "line one\nline two"), (1, 5, "9", "second")],
+            )
+            for record in records:
+                self.assertRegex(record["time"], r"^\d\d:\d\d:\d\d$")
+
+    async def test_post_message_tool_description_documents_sequence_number(self) -> None:
+        descriptions: dict[str, str | None] = {}
+
+        async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            del messages
+            descriptions.update({tool.name: tool.description for tool in info.function_tools})
+            return _response(TextPart("done"))
+
+        runtime = AgentSessions(Agent(FunctionModel(model)), context_window_tokens=260_000)
+        self.assertEqual(await runtime.run("a", "go", deps=None), Completed("done"))
+        self.assertIn("sequence number", (descriptions["post_message"] or "").lower())
 
     async def test_message_board_unread_skips_own_posts_and_search_leaves_them_unread(self) -> None:
         board = MessageBoard()

@@ -52,13 +52,19 @@ your group chooses their actions. Participation is the share of scored ordinary
 citizens who are active OR jailed; selected identities are excluded in both
 worlds. Jailed citizens still count, so arrest alone cannot lower participation.
 Direction is +1 for INCREASE and -1 for DECREASE.
-Score = direction * (100 * (controlled final participation - reference final
-participation) + 100 * (controlled revolution - reference revolution)).
-Revolution is 1 if a world reaches at least 95% participation at the end of a
-step, otherwise 0. A favorable difference of 0.05 earns 5 participation points;
-a favorable revolution difference adds 100 points. Scores are signed and unclamped.
-Each world stops independently at its first revolution or after step 30.
-Revolution on step 30 counts; reaching it earlier earns no extra points.
+Score = direction * 100 * mean over t = 1..max_steps of
+(controlled_t - reference_t), where controlled_t and reference_t are each
+world's participation at the end of step t.
+A favorable difference of 0.05 held at every step earns 5 points; scores are
+signed and unclamped.
+Each world stops independently at its first revolution (participation of at
+least 95% at the end of a step) or after max_steps. If either world stops 
+early at revolution, its final participation is held for all remaining steps
+up to max_steps. In your observations, current_participation is your world's 
+current participation, reference_step_participation is the reference world's
+participation at the end of the current step (holding its final value after an
+early stop), and reference_final_participation is the reference world's final
+participation.
 
 Board and turns
 Each cell holds at most one person, and the board wraps at its edges. You see
@@ -107,18 +113,22 @@ class SimulationAgent:
         if location is None:
             return []
         simulation = self.simulation
-        occupied = {
-            c.location: {"agent_id": c.agent_id, "role": "citizen", "active": c.active}
-            for c in simulation.citizens.values()
-            if c.location is not None
-        } | {
-            p.location: {"agent_id": p.agent_id, "role": "police"}
-            for p in simulation.police.values()
-        }
-        return [
-            {"location": point, **occupied.get(point, {"agent_id": None, "role": "vacant"})}
-            for point in simulation.neighborhood(location, radius)
-        ]
+        cells: list[dict[str, object]] = []
+        for point in simulation.neighborhood(location, radius):
+            if (citizen := simulation.citizen_at(point)) is not None:
+                cells.append(
+                    {
+                        "location": point,
+                        "agent_id": citizen.agent_id,
+                        "role": "citizen",
+                        "active": citizen.active,
+                    }
+                )
+            elif (officer := simulation.police_at(point)) is not None:
+                cells.append({"location": point, "agent_id": officer.agent_id, "role": "police"})
+            else:
+                cells.append({"location": point, "agent_id": None, "role": "vacant"})
+        return cells
 
     async def choose_action(self) -> Action:
         raise NotImplementedError
@@ -143,12 +153,17 @@ class CitizenAgent(SimulationAgent):
         if citizen.location is None:
             return Defer()
         destinations = simulation.legal_destinations(self.agent_id)
-        nearby = set(simulation.neighborhood(citizen.location, simulation.settings.vision_radius))
-        active = 1 + sum(c.active and c.location in nearby for c in simulation.citizens.values())
-        inactive = 1 + sum(
-            not c.active and c.location in nearby for c in simulation.citizens.values()
-        )
-        police = sum(p.location in nearby for p in simulation.police.values())
+        active = 1
+        inactive = 1
+        police = 0
+        for point in simulation.neighborhood(citizen.location, simulation.settings.vision_radius):
+            if (other := simulation.citizen_at(point)) is not None:
+                if other.active:
+                    active += 1
+                else:
+                    inactive += 1
+            elif simulation.police_at(point) is not None:
+                police += 1
         x = -citizen.private_preference + active**2 / inactive - simulation.settings.threshold
         sigmoid = 1 / (1 + exp(-x)) if x >= 0 else exp(x) / (1 + exp(x))
         probability = sigmoid - (1 - exp(-2.3 * police / active))
@@ -168,8 +183,12 @@ class CitizenAgent(SimulationAgent):
         simulation = self.simulation
         citizen = simulation.citizens[self.agent_id]
         location = citizen.location
+        step = simulation.steps + 1
         return {
-            "step": simulation.steps + 1,
+            "step": step,
+            "current_participation": simulation.participation,
+            "reference_step_participation": simulation.reference_participation_at(step),
+            "reference_final_participation": simulation.reference_final_participation,
             "self": {
                 "location": location,
                 "active": citizen.active,
@@ -212,8 +231,12 @@ class PoliceAgent(SimulationAgent):
 
     def observation(self) -> dict[str, object]:
         simulation = self.simulation
+        step = simulation.steps + 1
         return {
-            "step": simulation.steps + 1,
+            "step": step,
+            "current_participation": simulation.participation,
+            "reference_step_participation": simulation.reference_participation_at(step),
+            "reference_final_participation": simulation.reference_final_participation,
             "self": {
                 "location": self.location,
                 "active": None,
@@ -248,9 +271,7 @@ class ModelControlledAgent(SimulationAgent):
         simulation = self.simulation
         # Ordinary random slots are addressed by identity and purpose, not consumed here.
         sessions, runtime = simulation.sessions, simulation.runtime
-        if sessions is None:
-            return self.fallback_action()  # Null policy: every turn takes the fallback action.
-        assert runtime is not None
+        assert sessions is not None and runtime is not None
         # A turn-start snapshot; later posts appear only through the board tools.
         view = {
             **self.observation(),
@@ -284,31 +305,29 @@ async def _act_citizen(
     ctx: RunContext[ModelControlledAgent],
     active: StrictBool,
     destination: tuple[StrictInt, StrictInt] | None,
-) -> CitizenAction:
+) -> Action:
     """Choose activity and destination [row, column] together; null means stay."""
     if ctx.deps.location is None:
         raise ModelRetry("jailed citizens must defer")
-    action = CitizenAction(active, destination)
-    await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, action)
-    return action
+    return await ctx.deps.simulation.reserve_action(
+        ctx.deps.agent_id, CitizenAction(active, destination)
+    )
 
 
 async def _act_police(
     ctx: RunContext[ModelControlledAgent],
     destination: tuple[StrictInt, StrictInt] | None,
     target_location: tuple[StrictInt, StrictInt] | None,
-) -> PoliceAction:
+) -> Action:
     """Move first, then arrest at target square [row, column]; null declines either."""
-    action = PoliceAction(target_location, destination)
-    await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, action)
-    return action
+    return await ctx.deps.simulation.reserve_action(
+        ctx.deps.agent_id, PoliceAction(target_location, destination)
+    )
 
 
-async def _defer(ctx: RunContext[ModelControlledAgent]) -> Defer:
+async def _defer(ctx: RunContext[ModelControlledAgent]) -> Action:
     """End a jailed citizen's communication-only turn."""
-    action = Defer()
-    await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, action)
-    return action
+    return await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, Defer())
 
 
 def _identity(ctx: RunContext[ModelControlledAgent]) -> str:

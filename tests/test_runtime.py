@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from contextlib import chdir
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import httpx2 as httpx
@@ -360,10 +360,25 @@ class ModelProviderTests(SandboxTestCase):
                 model = create_model(selected)
                 client = cast(
                     AsyncOpenAI | AsyncAnthropic,
-                    model.client,  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+                    model.client,  # ty: ignore[missing-attribute]
                 )
                 self.addAsyncCleanup(client.close)
                 self.assertEqual(client.max_retries, PROVIDER_MAX_RETRIES)
+
+    async def test_discovered_context_window_reaches_the_model(self) -> None:
+        # Toolkit context limits, such as Coder's tool-result clearing, read the model's
+        # window; without it, models missing from the price registry assume 200k.
+        selections = (
+            ModelSelection(runtime="openrouter", model="vendor/model", provider="p"),
+            ModelSelection(
+                runtime="vllm", model="served", base_url="https://compatible.example.test/v1"
+            ),
+        )
+        for selected in selections:
+            with self.subTest(runtime=selected.runtime):
+                model = create_model(selected, context_window=1_040_000)
+                self.addAsyncCleanup(model.client.close)  # ty: ignore[missing-attribute]
+                self.assertEqual(model.context_window, 1_040_000)
 
     async def test_vllm_uses_native_profile_and_request_format(self) -> None:
         model = create_model(
@@ -443,9 +458,7 @@ class ModelProviderTests(SandboxTestCase):
             ("medium", {"enable_thinking": True, "reasoning_effort": "medium"}),
         ):
             with self.subTest(effort=effort):
-                settings = AgentSettings(
-                    reasoning_effort=cast(Literal["none", "medium"], effort), top_k=10
-                )
+                settings = AgentSettings(reasoning_effort=effort, top_k=10)
                 model = create_model(
                     ModelSelection(
                         runtime="vllm",
@@ -478,7 +491,7 @@ class ModelProviderTests(SandboxTestCase):
             ):
                 with self.subTest(tool_choice=tool_choice, strict=strict):
                     settings = AgentSettings(
-                        tool_choice=cast(Literal["required", "auto"], tool_choice),
+                        tool_choice=tool_choice,
                         strict_parameterless_tools=strict,
                     )
                     model = create_model(
@@ -619,7 +632,7 @@ class ModelProviderTests(SandboxTestCase):
                         model=name,
                         provider="selected-provider",
                         settings=AgentSettings(
-                            reasoning_effort=cast(Literal["medium", "none"], effort),
+                            reasoning_effort=effort,
                             temperature=1.0,
                             top_p=0.95,
                         ),
@@ -771,7 +784,7 @@ class ModelProviderTests(SandboxTestCase):
                 )
                 for identity in sim.controlled_agent_ids:
                     sim.citizens[identity].location = None
-                    sim.citizens[identity].jail_remaining = 1
+                    sim.citizens[identity].jail_remaining = 2
                 request = streamed_request(model.client, tool_name="defer", tool_args="{}")
                 with patch.object(model.client.chat.completions, "create", request):
                     await sim.step()

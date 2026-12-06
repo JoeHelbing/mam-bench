@@ -19,12 +19,11 @@
   cases/001/
     config.json
     ordinary.jsonl
-    null.jsonl                   # null-policy world: every selected turn falls back
     controlled.jsonl
     ordinary-outcome.json         # retained even if the controlled world fails
-    null-outcome.json
     controlled-outcome.json
-    result.json                  # one simulation-owned result, including scores
+    result.json                  # one simulation-owned result, including score
+    messages.jsonl               # shared message board posts, when any are posted
     turns.jsonl                  # exhausted-turn reason and fallback, when needed
     failure.json                 # failed case, when storage permits
 ```
@@ -33,9 +32,9 @@ Each trajectory starts with initialization, then appends every completed step
 immediately after settlement. Civil Violence writes one state per full cycle,
 not separate phase snapshots. States contain stable identities, locations,
 simulation-specific state, and intermediate measurements. Case results contain
-the exact settings, scored/controlled identities, all three outcomes (reference,
-null policy, controlled) and termination, and the raw, null-policy, and adjusted
-scores. Those same result objects feed saved and displayed totals.
+the exact settings, scored/controlled identities, both outcomes (reference and
+controlled) and termination, and the case score. Those same result objects feed
+saved and displayed totals.
 The effective setup records discovered context/capabilities separately from
 requested settings. It does not claim to know unreported endpoint generation
 defaults. Requested sampling and reasoning values are forwarded verbatim; the
@@ -57,12 +56,13 @@ usage artifact.
 `Agent.instrument_all()` is the single source of saved agent data: prompts,
 replies, returned reasoning, tool arguments/results, and usage. Model-controlled
 simulation turns use native streaming; completed responses are assembled into
-model spans. There are no separate Harness message snapshots, board archives,
+model spans. There are no separate Harness message snapshots,
 stream-event files, or raw vLLM chunks. Instrumentation does not record each
 chunk as it arrives, and interrupted streams may lack partial response content.
 Compaction does not erase earlier exported spans; nested summary requests are
-instrumented too. Session histories and board messages remain in memory for
-execution. Coder commands and file operations appear as native tool spans.
+instrumented too. Session histories remain in memory for execution; shared
+message board posts are appended to each case's `messages.jsonl` as they are
+posted. Coder commands and file operations appear as native tool spans.
 Package logs record session and sandbox IDs for cleanup diagnostics. Workspace
 files are not copied into local artifacts and are lost when the sandbox is
 terminated; notebook memory tools have been removed.
@@ -97,11 +97,12 @@ retried in two layers:
 A request that still fails after the last wait stops the world and the run as
 incomplete: `kind: provider` (or `network` or `timeout`), with no total.
 [Resume](#resuming-an-incomplete-run) it, or start a new run, perhaps on another
-provider. Each failed request still counts toward
-the turn's 25-request allowance, so a turn that exhausts the allowance while
-retrying ends with `usage_limit`. Incomplete streamed tool calls receive an
-explicit not-executed reply before retrying. Failed requests log their exception
-type, status code, and retry wait.
+provider. Failed requests still appear in recorded request counts, but transient
+retries do not consume the model's 25-request allowance (so a provider error
+never converts into a `usage_limit` fallback); total transient retries within
+one turn are capped at 25 before stopping the run as incomplete. Incomplete
+streamed tool calls receive an explicit not-executed reply before retrying.
+Failed requests log their exception type, status code, and retry wait.
 
 Failed tool calls have a cumulative three-failure limit per turn; successful
 calls do not reset it. At the limit, `call_error_limit` ends the turn with the
@@ -207,7 +208,7 @@ results and trajectories retain their existing atomic/checkpoint writes.
 `main.py --resume <run-directory>` continues an incomplete run in place. It
 reruns only the cases missing from `completed-cases.jsonl`, each in a fresh case
 directory, and leaves completed cases' artifacts unchanged. The final
-`benchmark.json` sums every case's `adjusted_score`, whichever attempt produced
+`benchmark.json` sums every case's `score`, whichever attempt produced
 it. Cases are independent and seeded, so only the model's own responses can
 differ from an uninterrupted run.
 

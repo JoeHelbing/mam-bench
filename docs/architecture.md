@@ -37,7 +37,8 @@ step loop for each, and writes initial/completed states. Its
 [board](../src/mam_bench/simulations/schelling/board.py) owns spatial state and
 measurements. Persistent [agents](../src/mam_bench/simulations/schelling/agents.py)
 choose actions; the simulation validates/reserves and settles them. Its
-[result](../src/mam_bench/simulations/schelling/results.py) calculates signed lift.
+[result](../src/mam_bench/simulations/schelling/results.py) calculates the signed
+time-mean score.
 
 For Civil Violence,
 [simulation.py](../src/mam_bench/simulations/civil_violence/simulation.py) follows the
@@ -50,7 +51,7 @@ either order, then `submit` the combined action. Jailed citizens `defer`.
 The simulation applies custody and atomic phase settlement before measuring
 participation and checking revolution.
 Its [result](../src/mam_bench/simulations/civil_violence/results.py) calculates the
-participation and revolution components through the same `score` property.
+signed time-mean participation score through the `score` property.
 
 Both use [sessions.py](../src/mam_bench/sessions.py) for individual model turns,
 private history/workspaces, and communication. Instructions carry identity, goal,
@@ -59,7 +60,7 @@ simulation owns legality and settlement. [scheduling.py](../src/mam_bench/schedu
 shares cohort ordering, concurrent admission, failure cleanup, and
 addressed random streams. [artifacts.py](../src/mam_bench/artifacts.py) writes supplied
 simulation records. The runner retains case
-results, and `BenchmarkResult.total_score` sums their null-adjusted scores.
+results, and `BenchmarkResult.total_score` sums their scores.
 
 At run-directory creation, the CLI enters [telemetry.py](../src/mam_bench/telemetry.py)
 in the task that owns the benchmark. It configures native Pydantic AI

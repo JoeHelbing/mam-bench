@@ -37,7 +37,7 @@ class BenchmarkResult(BaseModel):
     @computed_field
     @property
     def total_score(self) -> float:
-        return sum(case.adjusted_score for case in self.cases)
+        return sum(case.score for case in self.cases)
 
 
 class BenchmarkRunFailure(RuntimeError):

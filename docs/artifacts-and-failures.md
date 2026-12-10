@@ -130,7 +130,9 @@ Permanent HTTP errors (including invalid credentials or request parameters),
 turn deadlines, persistence failures, and simulation defects still stop the
 invocation and cancel outstanding turns. Completed records remain available.
 Native compaction runs before requests; a server-rejected context overflow
-follows normal provider-failure handling.
+follows normal provider-failure handling. When the model cannot produce a
+summary, compaction falls back to keeping only the recent history and the run
+continues, with nothing written to `failure.json` or the fallback counts.
 Failure records are best effort; failure to write one is logged without masking
 the original error. Both run and case `failure.json` retain the error message
 and complete traceback, including chained causes. The raised `BenchmarkRunFailure`

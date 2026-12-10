@@ -201,28 +201,6 @@ class _CallErrors[DepsT](AbstractCapability[DepsT]):
         return ModelRequestNode(ModelRequest(parts=parts))
 
 
-class _Compaction[DepsT](FallbackCompaction[DepsT]):
-    """Keep compaction failures distinct from recoverable agent tool retries."""
-
-    async def compact(
-        self, messages: list[ModelMessage], ctx: RunContext[DepsT]
-    ) -> list[ModelMessage]:
-        started = monotonic()
-        logger.debug("compaction.start messages=%d", len(messages))
-        try:
-            result = await super().compact(messages, ctx)
-        except UsageLimitExceeded:
-            # Summarization shares the parent turn's budget and reserves its pending request.
-            raise
-        except Exception as error:
-            logger.error("compaction.failed trace=%s", failure_trace(error))
-            raise ExecutionFailure("compaction", "compaction failed") from error
-        logger.debug(
-            "compaction.end messages=%d elapsed_s=%.3f", len(result), monotonic() - started
-        )
-        return result
-
-
 @dataclass(frozen=True)
 class Completed[T]:
     value: T
@@ -598,7 +576,8 @@ claimed, does not count toward those three.
             receipts=True,
         )
         return TieredCompaction(
-            tiers=[_Compaction[AgentDepsT]([summarizer, sliding])],
+            # A summary the model cannot produce falls back to the sliding window.
+            tiers=[FallbackCompaction[AgentDepsT]([summarizer, sliding])],
             target_fraction=settings.compaction_trigger_fraction,
             context_window=self._context_window_tokens,
         )

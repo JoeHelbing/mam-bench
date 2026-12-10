@@ -989,7 +989,7 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual(await runtime.run("a", "C" * 600, deps=None), Completed("normal-2"))
         self.assertEqual(model.summary_requests, 1)
 
-    async def test_compaction_fallback_and_unrecoverable_failure(self) -> None:
+    async def test_failed_summaries_fall_back_to_the_sliding_window(self) -> None:
         settings = AgentSettings(
             compaction_trigger_fraction=0.5,
             compaction_tail_tokens=20,
@@ -1002,18 +1002,19 @@ class AgentSessionsTests(SandboxTestCase):
         await runtime.run("a", "A" * 600, deps=None)
         self.assertEqual(await runtime.run("a", "B" * 600, deps=None), Completed("normal-2"))
         self.assertEqual(fallback.summary_requests, 1)
+        # A model that cannot write a valid summary keeps playing on the recent tail.
         broken = CompactionModel(
             summary_error=UnexpectedModelBehavior("Exceeded maximum output retries (2)")
         )
-        failed = AgentSessions(
+        degraded = AgentSessions(
             Agent(FunctionModel(broken)), context_window_tokens=200, settings=settings
         )
-        await failed.run("a", "A" * 600, deps=None)
-        from mam_bench.diagnostics import ExecutionFailure
-
-        with self.assertRaises(ExecutionFailure) as raised:
-            await failed.run("a", "B" * 600, deps=None)
-        self.assertEqual(raised.exception.kind, "compaction")
+        await degraded.run("a", "A" * 600, deps=None)
+        self.assertEqual(await degraded.run("a", "B" * 600, deps=None), Completed("normal-2"))
+        self.assertEqual(broken.summary_requests, 1)
+        parts = [part for message in degraded.history("a") for part in message.parts]
+        self.assertFalse(any(isinstance(part, CompactionPart) for part in parts))
+        self.assertFalse(any(getattr(part, "content", None) == "A" * 600 for part in parts))
 
     async def test_same_session_serializes_while_other_sessions_can_overlap(self) -> None:
         first_started = asyncio.Event()

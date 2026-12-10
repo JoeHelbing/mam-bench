@@ -39,7 +39,7 @@ Verified in the branch's source, rather than inferred from old run status:
 | --- | --- | --- |
 | `diagnostics.py` | Package-only stderr logging; configurable level; exception types and stack locations without bodies | Text records, no common run/case/turn/request context |
 | `runner.py` | Case start/end, classified failures, completed case results | Little visibility during a long case |
-| `sessions.py` | DEBUG request/tool/turn durations, tokens and outcomes; compaction timing | No joined scheduler timeline; compaction logs lack session context |
+| `sessions.py` | DEBUG request/tool/turn durations, tokens and outcomes | No joined scheduler timeline; no compaction logs |
 | `scheduling.py` | Concurrent admission and cohort/phase ordering | No measurements of queue delay, occupancy or phase waiting |
 | `artifacts.py` and simulations | Completed-step trajectories, messages, reasoning, tool histories, fallbacks and results | Rich forensic evidence but expensive to interpret as live progress |
 | Scratch campaign launcher | Sampled vLLM running/waiting requests and KV occupancy | Outside package; poll failures are silently skipped; no coverage accounting |

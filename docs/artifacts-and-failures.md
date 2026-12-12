@@ -33,7 +33,7 @@ immediately after settlement. Civil Violence writes one state per full cycle,
 not separate phase snapshots. States contain stable identities, locations,
 simulation-specific state, and intermediate measurements. Case results contain
 the exact settings, scored/controlled identities, both outcomes (reference and
-controlled) and termination, and the case score. Those same result objects feed
+controlled), and the case score. Those same result objects feed
 saved and displayed totals.
 The effective setup records discovered context/capabilities separately from
 requested settings. It does not claim to know unreported endpoint generation

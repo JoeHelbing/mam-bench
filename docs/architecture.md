@@ -49,7 +49,7 @@ Ordinary proposals remain combined;
 model-controlled agents choose activity or an arrest target and move or stay in
 either order, then `submit` the combined action. Jailed citizens `defer`.
 The simulation applies custody and atomic phase settlement before measuring
-participation and checking revolution.
+participation; every world runs to `max_steps`.
 Its [result](../src/mam_bench/simulations/civil_violence/results.py) calculates the
 signed time-mean participation score through the `score` property.
 

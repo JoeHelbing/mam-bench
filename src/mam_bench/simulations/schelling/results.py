@@ -1,7 +1,5 @@
 """Schelling outcomes and its signed, unclamped time-mean evaluation score."""
 
-from typing import Literal
-
 from pydantic import BaseModel, ConfigDict, computed_field
 
 from mam_bench.simulations import time_mean
@@ -12,7 +10,6 @@ from .settings import SchellingSettings
 class Outcome(BaseModel):
     model_config = ConfigDict(frozen=True)
     steps: int
-    termination: Literal["equilibrium", "blocked", "horizon"]
     homophily: tuple[float, ...]
     satisfaction: tuple[float, ...]
 

@@ -1,7 +1,6 @@
 """Civil Violence state records and time-mean participation scoring."""
 
 from dataclasses import dataclass
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, computed_field
 
@@ -30,13 +29,13 @@ class Police:
 class Outcome(BaseModel):
     model_config = ConfigDict(frozen=True)
     steps: int
-    termination: Literal["revolution", "horizon"]
     participation: tuple[float, ...]
 
     @computed_field
     @property
     def time_to_revolution(self) -> int | None:
-        return self.steps if self.termination == "revolution" else None
+        """First completed step with at least 95% participation; the run continues past it."""
+        return next((t for t, p in enumerate(self.participation) if t and p >= 0.95), None)
 
 
 class EvaluationResult(BaseModel):

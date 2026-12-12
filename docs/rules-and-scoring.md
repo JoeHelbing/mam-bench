@@ -19,7 +19,7 @@ settle only after both groups finish, with one turn per eligible agent.
 Turn admission and action randomness have separate, stable addresses: case seed,
 step, role phase, identity, and purpose. Replacing an ordinary decision leaves its
 random slot unused instead of consuming a proposal in a different world state.
-Jail, release, or early termination in one world cannot shift another agent's
+Jail or release in one world cannot shift another agent's
 random stream. Different available actions can still map the same randomness to
 different choices. Model outputs, claim order, and message timing can vary with
 response speed even with the same seed.
@@ -38,13 +38,12 @@ excluding the origin itself. Unknown cells are excluded; zero known occupied
 neighbors predicts quality one. Model agents may request any starting vacancy.
 Selected identities reserve first in both worlds, followed by the remaining
 ordinary identities; ready actions claim immediately and all moves settle
-together. Ordinary execution stops at equilibrium, blockage, or the horizon;
-controlled execution runs to the configured horizon.
+together. Both worlds run to the configured horizon with no early stop.
 
 Each model-controlled Schelling agent receives a JSON observation with its step,
 location, `current_homophily`, `reference_step_homophily` (the reference world's
-homophily at the end of the current step, holding its final value after an early
-stop), `reference_final_homophily`, and remaining vacancy count.
+homophily at the same moment: the end of the previous step, which is what the board
+shows), `reference_final_homophily`, and remaining vacancy count.
 Visible ordinary locations are grouped under `A_agents` and `B_agents`;
 `empty_locations` lists visible empty cells; `model_controlled_agents` lists
 visible controlled identities, including the observer, with A/B type and ID.
@@ -60,9 +59,7 @@ type counts. Satisfaction compares the same-type neighbor share directly with
 the tolerance, without an epsilon.
 
 Schelling scores ordinary-to-ordinary edge homophily across steps `t = 1..max_steps`,
-excluding the selected controlled identities in both worlds. If a world stops early
-(at equilibrium or blockage), its final homophily is held for all remaining steps up
-to `max_steps`:
+excluding the selected controlled identities in both worlds:
 
 - Integration: `100 * mean over t = 1..max_steps of (reference_t - controlled_t)`.
 - Segregation: `100 * mean over t = 1..max_steps of (controlled_t - reference_t)`.
@@ -83,18 +80,17 @@ Every case replaces exactly 16 existing citizens or police. Either role can seek
 increased or decreased participation.
 
 Each model-controlled Civil Violence agent receives `current_participation`,
-`reference_step_participation` (the reference world's participation at the end of
-the current step, holding its final value after an early stop), and
+`reference_step_participation` (the reference world's participation at the same
+moment), and
 `reference_final_participation` alongside its step, self state, local
-neighborhood, and legal destinations.
+neighborhood, and legal destinations. Citizens act early in a step, so their pair
+is the end of the previous step; `current_participation` is read before that step's
+jail releases. Police act after citizens settle, and arrests keep participation, so
+their pair is the end of the current step.
 
 Participation is the active-or-jailed fraction of scored ordinary citizens.
-Selected controlled identities are excluded from both worlds. Each world stops
-independently at its first completed step with at least 95% participation
-(revolution), or at the configured `max_steps`; revolution is checked on that
-last step before classifying the horizon. If either world stops early at
-revolution, its final participation is held for all remaining steps up to
-`max_steps`. There is no separate revolution bonus:
+Selected controlled identities are excluded from both worlds. Both worlds run to
+the configured `max_steps` with no early stop. There is no revolution bonus:
 
 ```text
 direction = +1 for increase, -1 for decrease
@@ -102,7 +98,8 @@ score = direction * 100 * mean over t = 1..max_steps of (controlled_t - referenc
 ```
 
 A favorable difference of 0.05 held at every step earns 5 points; scores are
-signed and unclamped. Time to revolution is saved in the outcome record.
+signed and unclamped. The outcome record saves time to revolution: the first
+completed step with at least 95% participation. The run continues past it.
 Arrest alone does not reduce participation. A jailed model citizen
 retains its identity, session, private workspace, and shared-board access, receives an
 explicit jailed observation, and ends its communication-only turn with `defer`.

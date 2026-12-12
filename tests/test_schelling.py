@@ -11,6 +11,7 @@ import numpy as np
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
+from mam_bench.simulations import time_mean
 from mam_bench.simulations.schelling.agents import Action, ModelControlledAgent, Move, OrdinaryAgent
 from mam_bench.simulations.schelling.results import EvaluationResult, Outcome
 from mam_bench.simulations.schelling.simulation import SchellingSim
@@ -51,20 +52,22 @@ class SchellingTests(SandboxTestCase):
         board.cells.flat[27] = 1
         self.assertEqual(int(board.satisfaction().sum()), 1)
 
-    async def test_high_tolerance_and_ordinary_stopping(self) -> None:
+    async def test_high_tolerance_and_settled_world_keeps_stepping(self) -> None:
         sim = SchellingSim(schelling(tolerance=0.999999999))
         await sim.step()
         self.assertEqual(sim.steps, 1)
-        equilibrium = SchellingSim(schelling(tolerance=0.0))
-        await equilibrium.step()
-        self.assertEqual(equilibrium.termination, "equilibrium")
-        self.assertEqual(equilibrium.steps, 0)
+        # Everyone is satisfied at tolerance zero: the step still counts and nothing moves.
+        settled = SchellingSim(schelling(tolerance=0.0))
+        before = settled.board.locations.tolist()
+        await settled.step()
+        self.assertEqual(settled.steps, 1)
+        self.assertEqual(settled.board.locations.tolist(), before)
 
     async def test_ordinary_trajectory_matches_independent_fraction_oracle(self) -> None:
         for radius in (1, 2, 3):
             settings = schelling(vision_radius=radius, max_steps=5)
             sim = SchellingSim(settings)
-            while sim.termination is None:
+            while sim.steps < settings.max_steps:
                 before = sim.snapshot()
                 cells: list[int] = sim.board.cells.ravel().tolist()
                 positions: list[int] = sim.board.locations.tolist()
@@ -214,18 +217,12 @@ class SchellingTests(SandboxTestCase):
             self.assertEqual(saved["score"], result.score)
             self.assertFalse({"null", "null_score", "adjusted_score"} & set(saved))
 
-    def test_time_mean_scoring_ignores_step_zero_pads_early_stop_and_detects_mid_run_gap(
-        self,
-    ) -> None:
+    def test_time_mean_scoring_ignores_step_zero_and_detects_mid_run_gap(self) -> None:
         # Columns: label, max_steps, reference homophily, controlled homophily, integration score.
         cases = (
             # Diverge mid-run and reconverge by step T: endpoint diff is 0, time-mean is nonzero.
             # Step 0 differs wildly (0.9 vs 0.1) and must not enter the average.
             ("reconverged", 4, (0.9, 0.5, 0.5, 0.5, 0.5), (0.1, 0.3, 0.3, 0.5, 0.5), 10.0),
-            # Reference stops early at step 1 and holds 0.8 through steps 2..4.
-            ("early_stop_step_1", 4, (0.2, 0.8), (0.2, 0.6, 0.6, 0.6, 0.6), 20.0),
-            # Reference stops at step 0 (immediate equilibrium) and holds 0.8 for steps 1..4.
-            ("early_stop_step_0", 4, (0.8,), (0.8, 0.6, 0.6, 0.6, 0.6), 20.0),
             # Worked example: favorable difference of 0.05 held at every step earns 5 points.
             ("worked_example", 3, (0.5, 0.55, 0.60, 0.65), (0.5, 0.50, 0.55, 0.60), 5.0),
         )
@@ -237,21 +234,20 @@ class SchellingTests(SandboxTestCase):
                         controlled_agent_ids=(0, 1),
                         scored_agent_ids=(2, 3),
                         reference=Outcome(
-                            steps=len(ref_trace) - 1,
-                            termination="equilibrium"
-                            if len(ref_trace) - 1 < max_steps
-                            else "horizon",
+                            steps=max_steps,
                             homophily=ref_trace,
                             satisfaction=(1.0,) * len(ref_trace),
                         ),
                         controlled=Outcome(
-                            steps=len(ctrl_trace) - 1,
-                            termination="horizon",
+                            steps=max_steps,
                             homophily=ctrl_trace,
                             satisfaction=(1.0,) * len(ctrl_trace),
                         ),
                     )
                     self.assertAlmostEqual(result.score, direction * expected)
+        # Every world runs to max_steps, so a short trajectory is an error, not padding.
+        with self.assertRaises(ValueError):
+            time_mean((0.2, 0.8), 4)
 
     def test_signed_unclamped_scores(self) -> None:
         # Columns: reference, controlled homophily held over 1 step; integration score.
@@ -268,13 +264,11 @@ class SchellingTests(SandboxTestCase):
                     scored_agent_ids=(2, 3),
                     reference=Outcome(
                         steps=1,
-                        termination="horizon",
                         homophily=(0.5, reference),
                         satisfaction=(1.0, 1.0),
                     ),
                     controlled=Outcome(
                         steps=1,
-                        termination="horizon",
                         homophily=(0.5, controlled),
                         satisfaction=(1.0, 1.0),
                     ),
@@ -430,7 +424,7 @@ class SchellingTests(SandboxTestCase):
     ) -> None:
         for label, settings in (
             ("multi_step", schelling(max_steps=4)),
-            ("early_stop", schelling(tolerance=0.0, max_steps=3)),
+            ("settled", schelling(tolerance=0.0, max_steps=3)),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
                 seen: dict[int, dict[str, object]] = {}
@@ -454,14 +448,17 @@ class SchellingTests(SandboxTestCase):
                 result = await SchellingSim(settings).evaluate(resources)
                 controlled = records(resources.writer.directory / "controlled.jsonl")
                 ref = result.reference.homophily
-                if label == "early_stop":
-                    self.assertEqual(result.reference.steps, 0)
-                    self.assertEqual(len(ref), 1)
+                # A settled reference still runs every step; it just stops changing.
+                self.assertEqual(result.reference.steps, settings.max_steps)
+                self.assertEqual(len(ref), settings.max_steps + 1)
+                if label == "settled":
+                    self.assertEqual(set(ref), {ref[0]})
                 self.assertEqual(set(seen), set(range(1, settings.max_steps + 1)))
                 for step in range(1, settings.max_steps + 1):
                     view = seen[step]
+                    # Both values describe the end of step - 1: the board the agent sees.
                     self.assertEqual(view["current_homophily"], controlled[step - 1]["homophily"])
-                    self.assertEqual(view["reference_step_homophily"], ref[min(step, len(ref) - 1)])
+                    self.assertEqual(view["reference_step_homophily"], ref[step - 1])
                     self.assertEqual(view["reference_final_homophily"], ref[-1])
                     self.assertNotIn("reference_homophily", view)
                 instructions = seen_instructions[0]

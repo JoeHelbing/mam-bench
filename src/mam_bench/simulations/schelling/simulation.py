@@ -1,7 +1,6 @@
 """Schelling owns paired evaluation, scheduling, settlement, and persistence."""
 
 from asyncio import Lock
-from typing import Literal
 
 import numpy as np
 from pydantic_ai import ModelRetry
@@ -50,7 +49,6 @@ class SchellingSim:
         )
         self.reference_homophily: tuple[float, ...] | None = None
         self.steps = 0
-        self.termination: Literal["equilibrium", "blocked", "horizon"] | None = None
         self._lock = Lock()
         self._stepping = False
         self._failed = False
@@ -63,15 +61,6 @@ class SchellingSim:
     @property
     def available(self) -> set[int]:
         return self._vacancies - set(self._moves.values())
-
-    def reference_homophily_at(self, step: int) -> float | None:
-        if not self.reference_homophily:
-            return None
-        return self.reference_homophily[min(step, len(self.reference_homophily) - 1)]
-
-    @property
-    def reference_final_homophily(self) -> float | None:
-        return self.reference_homophily[-1] if self.reference_homophily else None
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -116,8 +105,6 @@ class SchellingSim:
     async def step(self) -> None:
         if self._failed or self._stepping:
             raise RuntimeError("world is failed or already stepping")
-        if self.termination is not None:
-            return
         self._stepping = True
         try:
             self._vacancies = set(int(p) for p in np.flatnonzero(self.board.cells.ravel() == 0))
@@ -132,29 +119,8 @@ class SchellingSim:
                 ordinary=(a.agent_id for a in self.agents if a.agent_id not in selected),
                 act=self._act,
             )
-            if not self._moves and not self.controlled_agent_ids:
-                self.termination = (
-                    "equilibrium"
-                    if all(self.board.satisfaction().flat[self.board.locations])
-                    else "blocked"
-                )
-                return
             self.board.settle(self._moves)
             self.steps += 1
-            if self.steps == self.settings.max_steps:
-                self.termination = "horizon"
-                if not self.controlled_agent_ids:
-                    self._vacancies = set(
-                        int(p) for p in np.flatnonzero(self.board.cells.ravel() == 0)
-                    )
-                    self._moves = {}
-                    if all(self.board.satisfaction().flat[self.board.locations]):
-                        self.termination = "equilibrium"
-                    elif not any(
-                        isinstance(agent, OrdinaryAgent) and len(agent.improving_destinations())
-                        for agent in self.agents
-                    ):
-                        self.termination = "blocked"
         except BaseException:
             self._failed = True
             raise
@@ -165,16 +131,13 @@ class SchellingSim:
     async def run(self, writer: ArtifactWriter, name: str) -> Outcome:
         homophily, satisfaction = [self.board.homophily], [self.board.ordinary_satisfaction]
         writer.append(name + ".jsonl", self.snapshot())
-        while self.termination is None:
-            previous_step = self.steps
+        while self.steps < self.settings.max_steps:
             await self.step()
-            if self.steps != previous_step:
-                writer.append(name + ".jsonl", self.snapshot())
-                homophily.append(self.board.homophily)
-                satisfaction.append(self.board.ordinary_satisfaction)
+            writer.append(name + ".jsonl", self.snapshot())
+            homophily.append(self.board.homophily)
+            satisfaction.append(self.board.ordinary_satisfaction)
         outcome = Outcome(
             steps=self.steps,
-            termination=self.termination,
             homophily=tuple(homophily),
             satisfaction=tuple(satisfaction),
         )
@@ -183,7 +146,7 @@ class SchellingSim:
 
     async def evaluate(self, runtime: CaseRuntime) -> EvaluationResult:
         """Initialize distinct matched worlds once; the benchmark sees one result."""
-        if self.steps or self.termination is not None or self.runtime is not None:
+        if self.steps or self.runtime is not None:
             raise RuntimeError("evaluation requires a fresh ordinary world")
         controlled = SchellingSim(self.settings, runtime=runtime)
         assert controlled.sessions is not None

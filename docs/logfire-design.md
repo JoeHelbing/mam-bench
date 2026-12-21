@@ -1,10 +1,7 @@
 # Logfire trial and instrumentation design
 
-Status: draft for review, 2026-10-12. Viewer selected: Logfire, new free Personal
-project `joe-helbing/mam-bench` in the US region. Branch: `codex/observability`,
-based on upstream `dev`. The initial SDK trial is verified. The first integration
-slice now uses the native OpenTelemetry SDK for local collection and optional
-Logfire delivery; the broader scheduler and PGX collection design remains proposed.
+Historical design from 2026-10-12. MAM-Bench now saves telemetry locally only.
+See [artifacts and failures](artifacts-and-failures.md) for current behavior.
 
 ## Outcome
 

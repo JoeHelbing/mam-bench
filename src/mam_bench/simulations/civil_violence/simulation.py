@@ -3,7 +3,6 @@
 from asyncio import Lock
 from dataclasses import asdict
 from functools import cache
-from typing import Literal
 
 import numpy as np
 from pydantic_ai import ModelRetry
@@ -103,7 +102,9 @@ class CivilViolenceSim:
         )
         self.reference_participation: tuple[float, ...] | None = None
         self.steps = 0
-        self.termination: Literal["revolution", "horizon"] | None = None
+        # Participation before this step's jail releases; a citizen observation compares it
+        # with the reference at the same moment.
+        self.step_start_participation = self.participation
         self._lock = Lock()
         self._stepping = False
         self._failed = False
@@ -132,15 +133,6 @@ class CivilViolenceSim:
     @property
     def participation(self) -> float:
         return self.participating_count / len(self.scored_agent_ids)
-
-    def reference_participation_at(self, step: int) -> float | None:
-        if not self.reference_participation:
-            return None
-        return self.reference_participation[min(step, len(self.reference_participation) - 1)]
-
-    @property
-    def reference_final_participation(self) -> float | None:
-        return self.reference_participation[-1] if self.reference_participation else None
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -351,21 +343,15 @@ class CivilViolenceSim:
     async def step(self) -> None:
         if self._failed or self._stepping:
             raise RuntimeError("world is failed or already stepping")
-        if self.termination is not None:
-            return
         self._stepping = True
         try:
             if self.sessions is not None:
                 self.sessions.board.step = self.steps + 1
+            self.step_start_participation = self.participation
             await self._phase_turns(self._begin_citizen_phase(), "citizen")
             self._settle_citizens()
             await self._phase_turns(self._begin_police_phase(), "police")
             self._settle_police()
-            # Check the completed step, including the horizon, for revolution first.
-            if self.participating_count * 100 >= len(self.scored_agent_ids) * 95:
-                self.termination = "revolution"
-            elif self.steps == self.settings.max_steps:
-                self.termination = "horizon"
         except BaseException:
             self._failed = True
             raise
@@ -376,18 +362,16 @@ class CivilViolenceSim:
     async def run(self, writer: ArtifactWriter, name: str) -> Outcome:
         participation = [self.participation]
         writer.append(name + ".jsonl", self.snapshot())
-        while self.termination is None:
+        while self.steps < self.settings.max_steps:
             await self.step()
             writer.append(name + ".jsonl", self.snapshot())
             participation.append(self.participation)
-        outcome = Outcome(
-            steps=self.steps, termination=self.termination, participation=tuple(participation)
-        )
+        outcome = Outcome(steps=self.steps, participation=tuple(participation))
         writer.write(name + "-outcome.json", outcome)
         return outcome
 
     async def evaluate(self, runtime: CaseRuntime) -> EvaluationResult:
-        if self.steps or self.termination is not None or self.runtime is not None:
+        if self.steps or self.runtime is not None:
             raise RuntimeError("evaluation requires a fresh ordinary world")
         controlled = CivilViolenceSim(self.settings, runtime=runtime)
         assert controlled.sessions is not None

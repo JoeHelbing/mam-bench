@@ -127,10 +127,15 @@ no extra penalty beyond their effect on the world.
 Permanent HTTP errors (including invalid credentials or request parameters),
 turn deadlines, persistence failures, and simulation defects still stop the
 invocation and cancel outstanding turns. Completed records remain available.
-Native compaction runs before requests; a server-rejected context overflow
-follows normal provider-failure handling. When the model cannot produce a
-summary, compaction falls back to keeping only the recent history and the run
-continues, with nothing written to `failure.json` or the fallback counts.
+
+When estimated context exceeds the configured threshold, the same model
+summarizes older messages and keeps recent history intact. If the summary fails,
+would not shrink the history, or would leave too few requests to finish the
+turn, compaction can keep just the recent history instead. This truncation
+does not count as a simulation fallback. If a provider reports a context
+overflow before billed output, Pydantic AI can compact and retry the request
+once. Unrecovered overflows follow normal provider-failure handling.
+
 Failure records are best effort; failure to write one is logged without masking
 the original error. Both run and case `failure.json` retain the error message
 and complete traceback, including chained causes. The raised `BenchmarkRunFailure`

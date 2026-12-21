@@ -15,7 +15,8 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.shared import ReasoningEffort
 from pydantic_ai._json_schema import JsonSchema
 from pydantic_ai.capabilities import CombinedCapability
-from pydantic_ai.messages import FinishReason
+from pydantic_ai.messages import CompactionPart, FinishReason
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.openai import (
     OpenAIChatModel,
     OpenAIChatModelSettings,
@@ -97,7 +98,7 @@ class VLLMChatModel(OpenAIChatModel):
     """
 
     @property
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
         return _VLLMStreamedResponse
 
     def _map_finish_reason(self, key: str) -> FinishReason | None:
@@ -143,22 +144,36 @@ def vllm_settings(selection: ModelSelection, settings: ModelSettings) -> OpenAIC
     return resolved
 
 
+def exclude_summary_from_parent_span(request: ModelRequestContext) -> None:
+    """Keep summary tokens on their own chat span, counted once in run usage.
+
+    Pydantic AI 2.81 records the summary as a synthetic billed response on the
+    parent request as well as tracing its nested model call. The instrumentor
+    excludes responses with their own spans via the ledger's rejected list.
+    Remove when test_nested_compaction_requests_are_collected_once passes
+    without this workaround.
+    """
+    for billed in request._unrejected_usage_responses:
+        match billed.parts:
+            case [CompactionPart(kind="summary", provider_name=None)]:
+                request._usage_response_ledger.rejected.append(billed)
+
+
 def coder_without_tool_result_clearing[DepsT]() -> CombinedCapability[DepsT]:
     """Coder's tools and guidance without its bundled tool-result clearing.
 
-    Harness 0.74 Coder hard-codes ClearToolResults(max_fraction=0.7), with no
-    option to turn it off and no id another capability could replace. Our own
-    compaction triggers at the same point, and right after it compacts, the
-    toolkit still sizes the history from the last response's pre-compaction
-    usage, so the clearing fired on the same request and blanked older tool
-    results. It also fired alone in the 2026-11-16 paper dataset, where
-    OpenRouter models resolved a 200k window (DeepSeek: 269 clearings).
-    test_tool_results_are_never_cleared reproduces it. Coder defines only
-    __init__, so its remaining capabilities rebuild it exactly.
-    Remove when Coder can turn its tool-result clearing off.
+    Harness 0.81 bundles ClearToolResults and a private threshold targeting it.
+    Only session compaction may shorten history (test_tool_results_are_never_cleared).
+    Remove this workaround when Coder exposes a switch for clearing.
     """
-    coder = Coder[DepsT](sub_agents=False, repo_context=False)
-    kept = [cap for cap in coder.capabilities if not isinstance(cap, ClearToolResults)]
-    if len(kept) != len(coder.capabilities) - 1:
-        raise RuntimeError("Coder no longer bundles exactly one ClearToolResults; revisit")
+    # Empty board reads can be productive polling while other agents are posting.
+    coder = Coder[DepsT](sub_agents=False, repo_context=False, detect_loops=False)
+    kept = [
+        cap
+        for cap in coder.capabilities
+        if not isinstance(cap, ClearToolResults)
+        and not isinstance(getattr(cap, "capability", None), ClearToolResults)
+    ]
+    if len(kept) != len(coder.capabilities) - 2:
+        raise RuntimeError("Revisit Coder's bundled tool-result clearing and threshold")
     return CombinedCapability(kept)

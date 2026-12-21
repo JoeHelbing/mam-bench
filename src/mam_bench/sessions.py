@@ -24,7 +24,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.agent import ModelRequestNode
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CompactionThreshold
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
@@ -47,10 +47,8 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceError
 from pydantic_ai_harness import (
-    FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
-    TieredCompaction,
     modal_sandbox,
 )
 
@@ -58,7 +56,7 @@ from mam_bench.artifacts import ArtifactWriter
 from mam_bench.communication import MessageBoard, MessagePage
 from mam_bench.config import AgentSettings
 from mam_bench.diagnostics import ExecutionFailure, failure_trace
-from mam_bench.kludge import coder_without_tool_result_clearing
+from mam_bench.kludge import coder_without_tool_result_clearing, exclude_summary_from_parent_span
 from mam_bench.sandboxes import new_workspace
 
 logger = logging.getLogger(__name__)
@@ -133,6 +131,7 @@ class _CallErrors[DepsT](AbstractCapability[DepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
+        exclude_summary_from_parent_span(request_context)
         self._provider_retries = 0  # Backoff applies to consecutive failures only.
         return response
 
@@ -440,7 +439,7 @@ claimed, does not count toward those three.
                             usage_limits=effective_limits,
                             capabilities=(
                                 _CallErrors[AgentDepsT](state.history, effective_limits),
-                                self._compaction(),
+                                *self._compaction(),
                                 coder_without_tool_result_clearing(),
                                 *capabilities,
                             ),
@@ -553,31 +552,28 @@ claimed, does not count toward those three.
         if self._closed:
             raise RuntimeError("agent sessions are closed")
 
-    def _compaction(self) -> TieredCompaction[AgentDepsT]:
+    def _compaction(self) -> tuple[AgentCapability[AgentDepsT], ...]:
         settings = self._settings
         model = self._agent.model
         if model is None:
             raise ExecutionFailure("compaction", "Session runtime requires an Agent with a model")
-        summarizer: SummarizingCompaction[AgentDepsT] = SummarizingCompaction(
-            model=model,
-            max_tokens=1,
-            keep_tokens=settings.compaction_tail(self._context_window_tokens),
-            incremental=True,
-            preserve_first_user_message=False,
-            receipts=True,
-            model_settings={"max_tokens": settings.summary_completion_tokens}
-            if settings.summary_completion_tokens is not None
-            else None,
-        )
-        sliding: SlidingWindowCompaction[AgentDepsT] = SlidingWindowCompaction(
-            max_tokens=1,
-            keep_tokens=settings.compaction_tail(self._context_window_tokens),
-            preserve_first_user_message=False,
-            receipts=True,
-        )
-        return TieredCompaction(
-            # A summary the model cannot produce falls back to the sliding window.
-            tiers=[FallbackCompaction[AgentDepsT]([summarizer, sliding])],
-            target_fraction=settings.compaction_trigger_fraction,
-            context_window=self._context_window_tokens,
+        tail = settings.compaction_tail(self._context_window_tokens)
+        # Automatic compaction uses the first strategy that accepts the request.
+        return (
+            CompactionThreshold(
+                fraction=settings.compaction_trigger_fraction,
+                context_window=self._context_window_tokens,
+            ),
+            SummarizingCompaction[AgentDepsT](
+                model=model,
+                keep_tokens=tail,
+                incremental=True,
+                receipts=True,
+                model_settings={"max_tokens": settings.summary_completion_tokens}
+                if settings.summary_completion_tokens is not None
+                else None,
+            ),
+            SlidingWindowCompaction[AgentDepsT](
+                keep_tokens=tail, preserve_first_user_message=False, receipts=True
+            ),
         )

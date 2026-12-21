@@ -30,7 +30,9 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness.detect_loops import LoopNudgePart
 from pydantic_ai_harness.modal_sandbox import ModalSandboxBackend
+from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT
 
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.communication import MessageBoard
@@ -922,12 +924,20 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual((await board.read("a")).content, "")
 
     async def test_default_request_limit_stops_successful_read_loop_at_25(self) -> None:
+        prompts: list[str] = []
+
         async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             del info
+            prompts.append(_request_text(_latest_request(messages)))
+            # Even a model ignoring the wrap-up instruction must hit the hard limit.
             return _response(ToolCallPart("read_messages", {}, str(len(messages))))
 
         runtime = AgentSessions(Agent(FunctionModel(model)), context_window_tokens=260_000)
         self.assertEqual(await runtime.run("a", "go", deps=None), Stopped("usage_limit"))
+        parts = [part for message in runtime.history("a") for part in message.parts]
+        self.assertFalse(any(isinstance(part, LoopNudgePart) for part in parts))
+        self.assertEqual(prompts[1:24], [""] * 23)
+        self.assertIn(DEFAULT_WRAP_UP_PROMPT, prompts[24])
         self.assertEqual(runtime.usage.requests, 25)
         self.assertEqual(runtime.usage.tool_calls, 25)
 
@@ -968,7 +978,7 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual(await runtime.run("a", "go", deps=None), Stopped("retry_exhaustion"))
         self.assertEqual(runtime.usage.requests, 3)
 
-    async def test_compaction_request_budget_stops_turn_and_preserves_session(self) -> None:
+    async def test_compaction_uses_sliding_window_to_save_last_request_for_action(self) -> None:
         model = CompactionModel()
         runtime = AgentSessions(
             Agent(FunctionModel(model)),
@@ -982,11 +992,13 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual(await runtime.run("a", "A" * 600, deps=None), Completed("normal-1"))
         self.assertEqual(
             await runtime.run("a", "B" * 600, deps=None, usage_limits=UsageLimits(request_limit=1)),
-            Stopped("usage_limit"),
+            Completed("normal-2"),
         )
-        self.assertEqual(runtime.usage.requests, 1)
+        self.assertEqual(runtime.usage.requests, 2)
         self.assertEqual(model.summary_requests, 0)
-        self.assertEqual(await runtime.run("a", "C" * 600, deps=None), Completed("normal-2"))
+        parts = [part for message in runtime.history("a") for part in message.parts]
+        self.assertEqual([p.kind for p in parts if isinstance(p, CompactionPart)], ["truncation"])
+        self.assertEqual(await runtime.run("a", "C" * 600, deps=None), Completed("normal-3"))
         self.assertEqual(model.summary_requests, 1)
 
     async def test_failed_summaries_fall_back_to_the_sliding_window(self) -> None:
@@ -1013,7 +1025,7 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual(await degraded.run("a", "B" * 600, deps=None), Completed("normal-2"))
         self.assertEqual(broken.summary_requests, 1)
         parts = [part for message in degraded.history("a") for part in message.parts]
-        self.assertFalse(any(isinstance(part, CompactionPart) for part in parts))
+        self.assertEqual([p.kind for p in parts if isinstance(p, CompactionPart)], ["truncation"])
         self.assertFalse(any(getattr(part, "content", None) == "A" * 600 for part in parts))
 
     async def test_same_session_serializes_while_other_sessions_can_overlap(self) -> None:
@@ -1032,7 +1044,7 @@ class AgentSessionsTests(SandboxTestCase):
 
         runtime = AgentSessions(Agent(FunctionModel(model)), context_window_tokens=260_000)
         first = asyncio.create_task(runtime.run("a", "first", deps=None))
-        await first_started.wait()
+        await asyncio.wait_for(first_started.wait(), timeout=10)
         second = asyncio.create_task(runtime.run("a", "second", deps=None))
         await asyncio.sleep(0)
         self.assertEqual(calls, 1)

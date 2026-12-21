@@ -61,7 +61,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         with ExitStack() as stack:
 
             def started(path: Path) -> None:
-                stack.enter_context(collect_telemetry(path, send_to_logfire=True))
+                stack.enter_context(collect_telemetry(path))
                 print(f"Output directory: {path}", file=sys.stderr, flush=True)
 
             return await runner.run(

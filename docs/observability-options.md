@@ -1,7 +1,7 @@
 # Observability options for MAM-Bench
 
-Status: initial options proposal, 2026-10-12. The selected Logfire integration
-and current implementation are in [logfire-design.md](logfire-design.md).
+Historical options proposal from 2026-10-12. See [the original Logfire
+design](logfire-design.md) and [current local telemetry](artifacts-and-failures.md).
 Prepared on `codex/observability`, based on upstream `dev` commit
 `04d59f9fba2fd9b825bfcd51804bef43faedd35c`.
 

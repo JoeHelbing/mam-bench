@@ -3,7 +3,6 @@
 import contextlib
 import io
 import json
-import os
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -31,10 +30,6 @@ from support import (
 class MainTests(SandboxTestCase):
     def setUp(self) -> None:
         super().setUp()
-        # Local credentials must never enable remote export in offline CLI tests.
-        environment = patch.dict(os.environ, {"LOGFIRE_TOKEN": ""})
-        environment.start()
-        self.addCleanup(environment.stop)
         self.enterContext(served_model())
 
     def files(self, root: Path) -> list[str]:

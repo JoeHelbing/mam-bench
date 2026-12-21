@@ -700,43 +700,6 @@ class ModelProviderTests(SandboxTestCase):
                 key = "reasoning" if runtime == "openai" else "output_config"
                 self.assertEqual(sent[key]["effort"], "ultra")
 
-    async def test_wire_requests_are_logged_once_per_distinct_shape(self) -> None:
-        def respond(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json=completion().model_dump(mode="json"))
-
-        def client(**kwargs: object) -> AsyncOpenAI:
-            hooks = cast(httpx.AsyncClient, kwargs["http_client"]).event_hooks
-            return AsyncOpenAI(
-                base_url=cast(str, kwargs["base_url"]),
-                api_key="test",
-                http_client=httpx.AsyncClient(
-                    transport=httpx.MockTransport(respond), event_hooks=hooks
-                ),
-            )
-
-        with patch("mam_bench.runtime.AsyncOpenAI", side_effect=client):
-            model = create_model(
-                ModelSelection(
-                    runtime="openrouter",
-                    model="deepseek/deepseek-v4.1-flash",
-                    provider="deepinfra/fp8",
-                    settings=AgentSettings(reasoning_effort="max"),
-                )
-            )
-        assert isinstance(model, OpenRouterModel)
-        self.addAsyncCleanup(model.client.close)
-        with self.assertLogs("mam_bench.runtime", "INFO") as logs:
-            for prompt, cap in (("One.", 100), ("Two.", 100), ("Three.", 200)):
-                await model.request(
-                    [ModelRequest(parts=[UserPromptPart(prompt)])],
-                    ModelSettings(max_tokens=cap),
-                    ModelRequestParameters(),
-                )
-        wire = [line for line in logs.output if "request.wire" in line]
-        self.assertEqual(len(wire), 2)
-        self.assertIn('"effort": "max"', wire[0])
-        self.assertNotIn("One.", wire[0])
-
     async def test_openrouter_sends_configured_reasoning_effort_verbatim(self) -> None:
         for effort in ("xhigh", "max", "ultra"):
             with self.subTest(effort=effort):

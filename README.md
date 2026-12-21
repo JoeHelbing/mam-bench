@@ -159,10 +159,9 @@ uv run --no-sync main.py --resume results/default/<run-directory>
 ```
 
 Each CLI run uses Pydantic AI's `Agent.instrument_all()` to capture agent
-conversations, reasoning, tool calls/results, and usage. OpenTelemetry writes
-traces, logs, and metrics to `<run-directory>/telemetry/` under `--output`.
-Set `LOGFIRE_TOKEN` in `.env` or the environment to also send this telemetry
-to Logfire.
+conversations, returned reasoning, tool calls and results, model request
+parameters, and usage. OpenTelemetry writes traces, logs, and metrics only to
+`<run-directory>/telemetry/` under `--output`. Treat these files as sensitive.
 
 You can replace the six cases with a YAML suite of your own:
 

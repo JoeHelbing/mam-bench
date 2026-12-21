@@ -100,10 +100,16 @@ Sandbox startup is separate from the model-turn timeout.
 
 The shared custom image includes Python 3.14, NumPy 2.5.2, git, ripgrep, and
 util-linux. Coder supplies file tools and a shell, with subagents and repository
-context disabled. Its bundled tool-result clearing is removed, so only
-MAM-Bench's own compaction shrinks an agent's history. Agents retain their own workspace files between turns and
-can create notes or scripts. `observe()` returns their local observation;
-Python code can use `from observe import observe` to read the same snapshot.
+context disabled. Loop detection is off because another agent can post to the
+board after several empty reads. On the last allowed request, Coder asks for a
+terminal action and restricts tool choice to the action tools.
+
+Coder saves tool results over 64,000 characters to the agent's workspace and
+returns a preview and file path. If writing fails, it truncates the result.
+MAM-Bench disables Coder's automatic clearing of past tool results. Agents
+retain their workspace files between turns and can create notes or scripts.
+The `observe()` tool returns the agent's local observation. Python code can
+use `from observe import observe` to read the same snapshot.
 Each turn refreshes `observation.json`.
 
 Use the actual served model ID so PydanticAI's `VLLMProvider` can select its

@@ -49,7 +49,7 @@ Ordinary proposals remain combined;
 model-controlled agents choose activity or an arrest target and move or stay in
 either order, then `submit` the combined action. Jailed citizens `defer`.
 The simulation applies custody and atomic phase settlement before measuring
-participation and checking revolution.
+participation; every world runs to `max_steps`.
 Its [result](../src/mam_bench/simulations/civil_violence/results.py) calculates the
 signed time-mean participation score through the `score` property.
 
@@ -63,10 +63,10 @@ simulation records. The runner retains case
 results, and `BenchmarkResult.total_score` sums their scores.
 
 At run-directory creation, the CLI enters [telemetry.py](../src/mam_bench/telemetry.py)
-in the task that owns the benchmark. It configures native Pydantic AI
-instrumentation and OpenTelemetry providers/exporters for local traces, logs,
-and metrics, with optional Logfire delivery. `Agent.instrument_all()` is the single
-source of saved agent conversations, reasoning, tool calls/results, and usage.
+in the task that owns the benchmark. OpenTelemetry writes traces, logs, and
+metrics to the run directory. Pydantic AI's `Agent.instrument_all()` records
+conversations, returned reasoning, tool calls and results, model request
+parameters, and usage.
 Native call and conversation IDs identify requests and sessions in those traces.
 Native exception details are retained in traces; package logs also retain provider
 error bodies, including streaming errors. Sessions keep conversation history and

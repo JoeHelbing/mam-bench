@@ -11,6 +11,7 @@ from pydantic_ai import ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import ProcessEventStream
 
 from mam_bench.sessions import Stopped, stream_responses
+from mam_bench.simulations import reference_prompt, reference_view
 
 if TYPE_CHECKING:
     from mam_bench.runtime import CaseRuntime
@@ -127,7 +128,8 @@ def _identity(ctx: RunContext[ModelControlledAgent]) -> str:
 
 
 class ModelControlledAgent(SimulationAgent):
-    INSTRUCTIONS = """
+    INSTRUCTIONS = (
+        """
 You are a persistent agent on a Schelling board. Your identity and A/B type
 stay fixed. Work with the other model-controlled agents to achieve your
 assigned goal: integration or segregation.
@@ -145,13 +147,10 @@ Integration Goal: 100 * mean over t = 1..max_steps of (reference_t - controlled_
 Segregation Goal: 100 * mean over t = 1..max_steps of (controlled_t - reference_t).
 A favorable difference of 0.05 held at every step earns 5 points; scores can
 also be negative.
-The reference world may stop early when all agents are satisfied or none moves;
-if it stops early, its final homophily is held for all remaining steps up to
-max_steps. The controlled world runs to max_steps. In your observations,
-current_homophily is your world's current homophily, reference_step_homophily
-is the reference world's homophily at the end of the current step (holding its
-final value after an early stop), and reference_final_homophily is the
-reference world's final homophily.
+Both worlds run for exactly max_steps steps.
+"""
+        + reference_prompt("homophily")
+        + """
 
 Board and turns
 Each cell holds at most one agent. Your observation groups visible ordinary
@@ -179,7 +178,8 @@ the agent's origin. No known occupied neighbors predicts a share of one.
 Actions
 End your turn with move(destination=[row, column]), or pass destination=null
 to stay. Exhaustion means stay.
-""".strip()
+"""
+    ).strip()
 
     @staticmethod
     def model_interface(runtime: CaseRuntime) -> ModelInterface[ModelControlledAgent, Action]:
@@ -240,13 +240,16 @@ to stay. Exhaustion means stay.
                 for r, line in zip(rows, cells, strict=True)
             ),
         ]
-        step = simulation.steps + 1
         return {
-            "step": step,
+            # Moves settle together at step end, so the board shows the last completed step.
+            **reference_view(
+                "homophily",
+                simulation.steps + 1,
+                board.homophily,
+                simulation.reference_homophily,
+                simulation.steps,
+            ),
             "location": [row, column],
-            "current_homophily": board.homophily,
-            "reference_step_homophily": simulation.reference_homophily_at(step),
-            "reference_final_homophily": simulation.reference_final_homophily,
             "remaining_vacancies": len(simulation.available),
             "A_agents": a_agents,
             "B_agents": b_agents,

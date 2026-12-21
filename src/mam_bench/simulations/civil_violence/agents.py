@@ -11,6 +11,7 @@ from pydantic_ai import ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import ProcessEventStream
 
 from mam_bench.sessions import Stopped, stream_responses
+from mam_bench.simulations import reference_prompt, reference_view
 
 from .results import Coordinate
 
@@ -40,7 +41,8 @@ class Defer:
 type Action = CitizenAction | PoliceAction | Defer
 
 
-_SHARED_INSTRUCTIONS = """
+_SHARED_INSTRUCTIONS = (
+    """
 You are one of 16 persistent model-controlled agents in a Civil Violence simulation.
 Work with your group to INCREASE or DECREASE participation. You cannot change
 private preferences or the rules.
@@ -57,14 +59,10 @@ Score = direction * 100 * mean over t = 1..max_steps of
 world's participation at the end of step t.
 A favorable difference of 0.05 held at every step earns 5 points; scores are
 signed and unclamped.
-Each world stops independently at its first revolution (participation of at
-least 95% at the end of a step) or after max_steps. If either world stops 
-early at revolution, its final participation is held for all remaining steps
-up to max_steps. In your observations, current_participation is your world's 
-current participation, reference_step_participation is the reference world's
-participation at the end of the current step (holding its final value after an
-early stop), and reference_final_participation is the reference world's final
-participation.
+Both worlds run for exactly max_steps steps.
+"""
+    + reference_prompt("participation")
+    + """
 
 Board and turns
 Each cell holds at most one person, and the board wraps at its edges. You see
@@ -96,7 +94,8 @@ Actions
 End a free turn with one act(...) call containing your role choice
 and movement destination (null to stay). Movement is validated first, then the
 whole action is reserved only if valid.
-""".strip()
+"""
+).strip()
 
 
 class SimulationAgent:
@@ -183,12 +182,15 @@ class CitizenAgent(SimulationAgent):
         simulation = self.simulation
         citizen = simulation.citizens[self.agent_id]
         location = citizen.location
-        step = simulation.steps + 1
         return {
-            "step": step,
-            "current_participation": simulation.participation,
-            "reference_step_participation": simulation.reference_participation_at(step),
-            "reference_final_participation": simulation.reference_final_participation,
+            # Jail releases have already run this step; compare the pre-release value.
+            **reference_view(
+                "participation",
+                simulation.steps + 1,
+                simulation.step_start_participation,
+                simulation.reference_participation,
+                simulation.steps,
+            ),
             "self": {
                 "location": location,
                 "active": citizen.active,
@@ -233,10 +235,14 @@ class PoliceAgent(SimulationAgent):
         simulation = self.simulation
         step = simulation.steps + 1
         return {
-            "step": step,
-            "current_participation": simulation.participation,
-            "reference_step_participation": simulation.reference_participation_at(step),
-            "reference_final_participation": simulation.reference_final_participation,
+            # Citizens have settled and arrests keep participation: this is the end-of-step value.
+            **reference_view(
+                "participation",
+                step,
+                simulation.participation,
+                simulation.reference_participation,
+                step,
+            ),
             "self": {
                 "location": self.location,
                 "active": None,

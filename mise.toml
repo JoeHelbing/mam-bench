@@ -5,8 +5,8 @@ UV_PYTHON = "3.14.7"
 
 [tools]
 python = "3.14.7"
-uv = "0.13.10"
-"pipx:jupyterlab" = "4.6.6"
+uv = "0.13.15"
+"pipx:jupyterlab" = "4.7.0"
 "pipx:nbdev" = "3.3.38"
 
 [tasks.setup]

@@ -1,15 +1,8 @@
 """Provider construction and settings shared by every simulation."""
 
-import hashlib
-import json
-import logging
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import cast
 
-import anthropic
-import httpx2 as httpx
-import openai
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 from openai.types.shared import ReasoningEffort
@@ -40,8 +33,6 @@ from mam_bench.qualification import FallbackLedger
 # failures itself with exponential backoff (0.5 s doubling to 8 s, honoring
 # Retry-After), about 80-100 s per request, before a session-level retry.
 PROVIDER_MAX_RETRIES = 16
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -88,33 +79,6 @@ class OpenRouterSettings(BaseSettings):
     api_key: SecretStr = Field(min_length=1)
 
 
-def _wire_recorder() -> Callable[[httpx.Request], Awaitable[None]]:
-    """Log each distinct request body once; conversation content stays in traces."""
-    seen: set[str] = set()
-
-    async def record(request: httpx.Request) -> None:
-        try:
-            body = json.loads(request.content)
-        except ValueError:
-            return
-        if not isinstance(body, dict):
-            return
-        shape = json.dumps(
-            {
-                k: v
-                for k, v in cast(dict[str, object], body).items()
-                if k not in ("messages", "input")
-            },
-            sort_keys=True,
-        )
-        key = hashlib.sha256(shape.encode()).hexdigest()
-        if key not in seen:
-            seen.add(key)
-            logger.info("request.wire method=%s url=%s body=%s", request.method, request.url, shape)
-
-    return record
-
-
 def create_model(selection: ModelSelection, context_window: int | None = None) -> Model:
     """Apply shared request overrides; sessions own action and summary output caps.
 
@@ -139,7 +103,6 @@ def create_model(selection: ModelSelection, context_window: int | None = None) -
         # Unified thinking only switches reasoning; each runtime's native field
         # below carries the configured effort verbatim for the provider to judge.
         request_settings["thinking"] = effort != "none"
-    hooks = {"request": [_wire_recorder()]}
     if agent_settings.top_k is not None:
         request_settings["extra_body"] = {"top_k": agent_settings.top_k}
 
@@ -160,10 +123,7 @@ def create_model(selection: ModelSelection, context_window: int | None = None) -
         return AnthropicModel(
             selection.model,
             provider=AnthropicProvider(
-                anthropic_client=AsyncAnthropic(
-                    max_retries=PROVIDER_MAX_RETRIES,
-                    http_client=anthropic.DefaultAsyncHttpxClient(event_hooks=hooks),
-                )
+                anthropic_client=AsyncAnthropic(max_retries=PROVIDER_MAX_RETRIES)
             ),
             settings=anthropic_settings,
         )
@@ -181,12 +141,7 @@ def create_model(selection: ModelSelection, context_window: int | None = None) -
             openai_settings["openai_reasoning_effort"] = cast(ReasoningEffort, effort)
         return OpenAIResponsesModel(
             selection.model,
-            provider=OpenAIProvider(
-                openai_client=AsyncOpenAI(
-                    max_retries=PROVIDER_MAX_RETRIES,
-                    http_client=openai.DefaultAsyncHttpxClient(event_hooks=hooks),
-                )
-            ),
+            provider=OpenAIProvider(openai_client=AsyncOpenAI(max_retries=PROVIDER_MAX_RETRIES)),
             profile=profile,
             settings=openai_settings,
         )
@@ -205,7 +160,6 @@ def create_model(selection: ModelSelection, context_window: int | None = None) -
                     base_url=selection.base_url,
                     api_key=VLLMSettings().api_key.get_secret_value(),
                     max_retries=PROVIDER_MAX_RETRIES,
-                    http_client=openai.DefaultAsyncHttpxClient(event_hooks=hooks),
                 )
             ),
             settings=vllm_settings(selection, request_settings),
@@ -242,7 +196,6 @@ def create_model(selection: ModelSelection, context_window: int | None = None) -
                     api_key=settings.api_key.get_secret_value(),
                     default_headers={"X-Title": "MAM-Bench"},
                     max_retries=PROVIDER_MAX_RETRIES,
-                    http_client=openai.DefaultAsyncHttpxClient(event_hooks=hooks),
                 )
             ),
             settings=router_settings,

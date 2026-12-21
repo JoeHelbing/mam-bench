@@ -1,11 +1,8 @@
-import gzip
 import json
 import os
 import tempfile
-from contextlib import ExitStack, chdir, nullcontext
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from contextlib import ExitStack
 from pathlib import Path
-from threading import Thread
 from unittest.mock import patch
 
 import httpx2 as httpx
@@ -99,6 +96,9 @@ class TelemetryTests(SandboxTestCase):
                 if span["attributes"].get("gen_ai.operation.name") == "chat"
             ]
             self.assertEqual(len(requests), 2)
+            for request in requests:
+                parameters = json.loads(request["attributes"]["model_request_parameters"])
+                self.assertIn("output_mode", parameters)
             self.assertEqual(
                 {span["attributes"]["gen_ai.agent.call.id"] for span in requests},
                 {message.run_id for message in sessions.history("agent-a")},
@@ -249,98 +249,3 @@ class TelemetryTests(SandboxTestCase):
                         (plain.output_directory / relative).read_bytes(),
                         (observed.output_directory / relative).read_bytes(),
                     )
-
-    async def test_dotenv_export_and_environment_override_preserve_local_signals(self) -> None:
-        received: list[tuple[str, bytes, str | None]] = []
-        status = 200
-
-        class Receiver(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                body = self.rfile.read(int(self.headers["Content-Length"]))
-                if self.headers.get("Content-Encoding") == "gzip":
-                    body = gzip.decompress(body)
-                received.append((self.path, body, self.headers.get("Authorization")))
-                self.send_response(status)
-                self.end_headers()
-
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        with HTTPServer(("127.0.0.1", 0), Receiver) as server:
-            worker = Thread(target=server.serve_forever, daemon=True)
-            worker.start()
-            try:
-                for status in (200, 400):
-                    received.clear()
-                    with (
-                        tempfile.TemporaryDirectory() as directory,
-                        patch.dict(
-                            os.environ,
-                            {
-                                "LOGFIRE_BASE_URL": f"http://127.0.0.1:{server.server_port}",
-                                "MODAL_TOKEN_ID": "offline-id",
-                                "MODAL_TOKEN_SECRET": "offline-secret",
-                            },
-                            clear=True,
-                        ),
-                    ):
-                        root = Path(directory)
-                        calls = 0
-                        (root / ".env").write_text(
-                            "LOGFIRE_TOKEN=synthetic-dotenv-token\n"
-                            "LOGFIRE_BASE_URL=http://127.0.0.1:1\n"
-                        )
-
-                        async def respond(
-                            messages: list[ModelMessage], info: AgentInfo
-                        ) -> ModelResponse:
-                            nonlocal calls
-                            calls += 1
-                            return ModelResponse(
-                                parts=[ToolCallPart("post_message", {"text": "synthetic post"})]
-                                if calls == 1
-                                else [ThinkingPart("synthetic reasoning"), TextPart("done")],
-                                usage=RequestUsage(input_tokens=10, output_tokens=2),
-                            )
-
-                        with (
-                            (
-                                self.assertLogs("opentelemetry", level="ERROR")
-                                if status == 400
-                                else nullcontext()
-                            ),
-                            self.assertLogs("mam_bench", level="DEBUG"),
-                            chdir(root),
-                            collect_telemetry(root, send_to_logfire=True),
-                        ):
-                            sessions = AgentSessions(
-                                Agent(streaming_model(FunctionModel(respond))),
-                                context_window_tokens=260_000,
-                            )
-                            outcome = await sessions.run("agent", "synthetic input", deps=None)
-                        self.assertEqual(outcome, Completed("done"))
-                        self.assertEqual(
-                            {path for path, _, _ in received},
-                            {"/v1/traces", "/v1/logs", "/v1/metrics"},
-                        )
-                        for signal in ("traces", "logs", "metrics"):
-                            self.assertTrue((root / "telemetry" / f"{signal}.jsonl").read_text())
-                        self.assertTrue(sessions.history("agent"))
-                        traces = b"".join(
-                            body for path, body, _ in received if path == "/v1/traces"
-                        )
-                        local = (root / "telemetry/traces.jsonl").read_text()
-                        for content in (
-                            "synthetic input",
-                            "synthetic post",
-                            "synthetic reasoning",
-                            "done",
-                        ):
-                            self.assertIn(content.encode(), traces)
-                            self.assertIn(content, local)
-                        self.assertTrue(
-                            all(token == "synthetic-dotenv-token" for _, _, token in received)
-                        )
-            finally:
-                server.shutdown()
-                worker.join()

@@ -192,6 +192,21 @@ For background, read Google's [unit-testing guidance](https://abseil.io/resource
 Meta's [TestGen-LLM study](https://arxiv.org/abs/2402.09171), and its
 [mutation-guided test-generation study](https://arxiv.org/abs/2501.12862).
 
+## Adding a simulation
+
+Every simulation runs both the reference and controlled worlds for exactly
+`max_steps` steps. Do not add a stop condition such as equilibrium, blockage, or
+revolution: design the dynamics so that a settled world keeps stepping without
+changing, and record events like revolution as outcome fields instead of ending
+the run. Each trajectory then holds `max_steps + 1` values, and
+[`time_mean`](src/mam_bench/simulations/__init__.py) rejects any other length.
+
+Build the outcome fields of a model observation with
+[`reference_view`](src/mam_bench/simulations/__init__.py), and describe them in
+the prompt with `reference_prompt`. Pass the number of completed steps that the
+controlled value reflects, so the controlled and reference values describe the
+same moment.
+
 ## Promotion and release
 
 The promotion workflow opens a `dev` to `main` PR when `dev` has unpromoted commits. GitHub updates the open PR as more changes land on `dev`; after it is merged, the workflow opens a new one on the next `dev` push with unpromoted commits. Feature PRs into `dev` are squash-merged so their Conventional Commit titles become the change commits. Merge the promotion PR with a **merge commit**, not squash, so release-please sees each `feat:` or `fix:` commit from `dev`. The `main` ruleset requires merge commits; the `dev` ruleset allows both methods because syncing `main` back into `dev` also needs a merge commit.

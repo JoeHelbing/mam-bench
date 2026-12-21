@@ -117,8 +117,9 @@ jailed at any one turn; persistence across turns is not required. Jailed citizen
 count in both numerator and denominator; model-controlled identities are
 excluded in both the model run and its ordinary reference. The threshold is
 checked after each complete Civil Violence Cycle, once citizen and security
-actions have resolved. Its first occurrence ends the run, and that completed
-cycle is recorded as the time to revolution.
+actions have resolved. Its first occurrence's completed
+cycle is recorded as the time to revolution. Revolution does not end the run;
+both worlds continue to max_steps.
 _Avoid_: sustained activity, regime collapse
 
 **Primary Score**:
@@ -210,8 +211,7 @@ _Avoid_: evaluation seed, trial
 
 **Final Satisfaction**:
 The fraction of occupied agents satisfying their tolerance rule in a run's
-final retained state. It remains defined for equilibrium, blocked, and
-horizon-exhausted runs.
+final retained state, after max_steps.
 _Avoid_: equilibrium satisfaction, similarity
 
 **Satisfaction Manifold**:
@@ -310,7 +310,7 @@ _Avoid_: landscape average, reference landscape cell
 
 **Directional Lift**:
 The signed time-mean difference between model-run and Counterfactual Reference
-Ordinary Edge Homophily across steps 1..max_steps (holding early-stopped values),
+Ordinary Edge Homophily across steps 1..max_steps,
 oriented so positive values always indicate movement toward the assigned
 integration or segregation objective.
 _Avoid_: improvement, normalized score

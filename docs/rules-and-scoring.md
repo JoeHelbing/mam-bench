@@ -40,17 +40,22 @@ Selected identities reserve first in both worlds, followed by the remaining
 ordinary identities; ready actions claim immediately and all moves settle
 together. Both worlds run to the configured horizon with no early stop.
 
-Each model-controlled Schelling agent receives a JSON observation with its step,
-location, `current_homophily`, `reference_step_homophily` (the reference world's
-homophily at the same moment: the end of the previous step, which is what the board
-shows), `reference_final_homophily`, and remaining vacancy count.
-Visible ordinary locations are grouped under `A_agents` and `B_agents`;
-`empty_locations` lists visible empty cells; `model_controlled_agents` lists
-visible controlled identities, including the observer, with A/B type and ID.
-`rendered_map` gives the same local cells with absolute row/column labels that
-wrap around the board (`A`/`B` ordinary, `A#id`/`B#id` controlled, `.` empty).
-Distant locations remain hidden. Model-facing types are A/B; saved trajectories
-retain their numeric internal types.
+Each turn starts with one JSON observation. The same snapshot is available
+through `observe()` and `observation.json`. The `self` record identifies the
+observer. The local `rendered_map` uses absolute row and column labels that
+wrap at the edges. It marks the observer with `@`, vacancies with `.`, and
+other model agents with their symbol and ID (for example, `B#170`).
+Only `other_model_controlled_agents_in_view` includes other agents' IDs.
+`empty_locations_in_view` lists visible vacancies. A listed cell can be
+claimed during the turn, and an unseen vacancy can still be a valid move.
+`message_board.unread_count_at_turn_start` excludes the observer's posts.
+Observation metrics round to three decimal places. Scores and saved
+trajectories retain full precision.
+
+Schelling groups ordinary locations by type in `ordinary_A_locations_in_view`
+and `ordinary_B_locations_in_view`. Saved trajectories retain numeric types.
+`current_homophily` and `reference_step_homophily` describe the end of the
+previous step. `reference_final_homophily` gives the final reference value.
 
 Set `tolerance` and `vacancy_fraction` as numbers between zero and one (for example,
 `0.75` and `0.25`). Vacancy counts round `board_size ** 2 * vacancy_fraction` to the
@@ -79,14 +84,19 @@ when moving, or adjacent to their current position when staying.
 Every case replaces exactly 16 existing citizens or police. Either role can seek
 increased or decreased participation.
 
-Each model-controlled Civil Violence agent receives `current_participation`,
-`reference_step_participation` (the reference world's participation at the same
-moment), and
-`reference_final_participation` alongside its step, self state, local
-neighborhood, and legal destinations. Citizens act early in a step, so their pair
-is the end of the previous step; `current_participation` is read before that step's
-jail releases. Police act after citizens settle, and arrests keep participation, so
-their pair is the end of the current step.
+Civil Violence groups visible ordinary agents by activity and role in
+`ordinary_active_citizen_locations_in_view` (A),
+`ordinary_inactive_citizen_locations_in_view` (I) and
+`ordinary_police_locations_in_view` (P). Officers determine arrest targets
+relative to their chosen position. Jailed observers receive an empty map
+and empty location lists. `jailed_citizen_count` counts everyone in custody
+after releases and before new arrests, including selected citizens.
+
+`current_participation` and `reference_step_participation` compare both
+worlds at the same point. For citizens this is the previous step's end,
+before the releases reflected in the map and jail count. For police it is
+after citizens settle. Arrests leave that fraction unchanged.
+`reference_final_participation` is the final reference value.
 
 Participation is the active-or-jailed fraction of scored ordinary citizens.
 Selected controlled identities are excluded from both worlds. Both worlds run to

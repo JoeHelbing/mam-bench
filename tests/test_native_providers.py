@@ -223,11 +223,7 @@ class NativeProviderTests(SandboxTestCase):
                                         else cast(list[dict[str, object]], content)
                                     )
                                     texts = [block.get("text", "") for block in blocks]
-                                    field = (
-                                        "empty_locations"
-                                        if kind == "schelling"
-                                        else "legal_destinations"
-                                    )
+                                    field = "empty_locations_in_view"
                                     for text in texts:
                                         if isinstance(text, str) and text.lstrip().startswith("{"):
                                             view = cast(dict[str, object], json.loads(text))

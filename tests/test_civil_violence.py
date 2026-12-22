@@ -32,20 +32,18 @@ class CivilViolenceTests(SandboxTestCase):
     async def test_all_roles_share_vision_radius(self) -> None:
         for role in ("citizen", "police"):
             with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
-                seen: dict[int, int] = {}
+                seen: dict[int, dict[str, object]] = {}
 
                 async def script(
                     messages: list[ModelMessage],
                     info: AgentInfo,
                     *,
-                    seen: dict[int, int] = seen,
+                    seen: dict[int, dict[str, object]] = seen,
                 ) -> ModelResponse:
                     if not turn_calls(messages):
-                        identity = int(
-                            cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                        )
                         view = observation(messages)
-                        seen[identity] = len(cast(list[object], view["neighborhood"]))
+                        identity = cast(dict[str, int], view["self"])["id"]
+                        seen[identity] = view
                     return await stay(messages, info)
 
                 sim = CivilViolenceSim(
@@ -54,7 +52,27 @@ class CivilViolenceTests(SandboxTestCase):
                 )
                 await sim.step()
                 self.assertEqual(set(seen), set(sim.controlled_agent_ids))
-                self.assertEqual(set(seen.values()), {24})
+                for view in seen.values():
+                    visible = sum(
+                        len(cast(list[object], values))
+                        for name, values in view.items()
+                        if name.endswith("_in_view")
+                    )
+                    self.assertEqual(visible, 24)
+                # Citizen 29 at [0,1] and officer 51 at [6,0] both see wraparound.
+                view = seen[29 if role == "citizen" else 51]
+                lines = [line.split() for line in cast(list[str], view["rendered_map"])]
+                self.assertEqual(lines[3][3], "@")
+                if role == "citizen":
+                    self.assertEqual(lines[0], ["c7", "c0", "c1", "c2", "c3"])
+                    self.assertEqual(lines[1][0], "r6")
+                    self.assertEqual(lines[1][4], "I#21")
+                    ordinary = cast(
+                        list[list[int]], view["ordinary_inactive_citizen_locations_in_view"]
+                    )
+                    self.assertNotIn([6, 2], ordinary)
+                else:
+                    self.assertEqual(lines[2][4], "P#62")
 
     async def test_activation_pseudocounts_and_unrounded_arrest_risk(self) -> None:
         # With one visible active citizen, A=2, I=1. Threshold 4 gives p=0.5.
@@ -113,7 +131,7 @@ class CivilViolenceTests(SandboxTestCase):
         views: list[dict[str, object]] = []
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             view = observation(messages)
             if identity == released_id:
                 if not turn_calls(messages):
@@ -210,9 +228,7 @@ class CivilViolenceTests(SandboxTestCase):
                     ) -> ModelResponse:
                         # Observe participants through the model interface, independently
                         # of the result's controlled/scored identity lists.
-                        observed_ids.add(
-                            int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
-                        )
+                        observed_ids.add(cast(dict[str, int], observation(messages)["self"])["id"])
                         return await stay(messages, info)
 
                     resources = runtime(Path(directory) / "case", FunctionModel(policy))
@@ -287,9 +303,7 @@ class CivilViolenceTests(SandboxTestCase):
                 async def ordinary_policy(
                     messages: list[ModelMessage], info: AgentInfo
                 ) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     calls.add(identity)
                     agent = sim.agents[identity]
                     assert isinstance(agent, (CitizenAgent, PoliceAgent))
@@ -353,9 +367,7 @@ class CivilViolenceTests(SandboxTestCase):
                 order: list[int] = []
 
                 async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     calls[identity] = calls.get(identity, 0) + 1
                     if identity == order[0]:
                         if not points:
@@ -478,14 +490,12 @@ class CivilViolenceTests(SandboxTestCase):
                 async def ordinary_policy(
                     messages: list[ModelMessage], info: AgentInfo
                 ) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     called.add(identity)
                     view = observation(messages)
                     step = cast(int, view["step"]) - 1
                     phase = role
-                    destinations = cast(list[list[int]], view["legal_destinations"])
+                    destinations = cast(list[list[int]], view["empty_locations_in_view"])
                     movement = slots.rng(step, phase, identity, "movement")
                     point = (
                         destinations[int(movement.integers(len(destinations)))]
@@ -502,11 +512,11 @@ class CivilViolenceTests(SandboxTestCase):
                     center = (location[0], location[1])
                     adjacent = set(geometry.neighborhood(center, 1))
                     targets = [
-                        cast(list[int], person["location"])
-                        for person in cast(list[dict[str, object]], view["neighborhood"])
-                        if person["role"] == "citizen"
-                        and person["active"]
-                        and tuple(cast(list[int], person["location"])) in adjacent
+                        point
+                        for point in cast(
+                            list[list[int]], view["ordinary_active_citizen_locations_in_view"]
+                        )
+                        if tuple(point) in adjacent
                     ]
                     choice = slots.rng(step, phase, identity, "target")
                     target = targets[int(choice.integers(len(targets)))] if targets else None
@@ -623,7 +633,7 @@ class CivilViolenceTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal remembered
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             view = observation(messages)
             step = cast(int, view["step"])
             key = (identity, step)
@@ -672,9 +682,14 @@ class CivilViolenceTests(SandboxTestCase):
             self.assertFalse(citizen.active)
             self.assertIs(agent, sim.agents[jailed_id])
             self.assertTrue(remembered)
+            self.assertTrue(jailed_views)
+            self.assertEqual(jailed_views[0]["jailed_citizen_count"], 1)
             self.assertTrue(
                 all(
-                    view["neighborhood"] == [] and view["legal_destinations"] == []
+                    view["rendered_map"] == []
+                    and all(
+                        values == [] for name, values in view.items() if name.endswith("_in_view")
+                    )
                     for view in jailed_views
                 )
             )
@@ -726,9 +741,7 @@ class CivilViolenceTests(SandboxTestCase):
                 moved: dict[int, tuple[int, int]] = {}
 
                 async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     destination: tuple[int, int] | None = None
                     if not moved:
                         view = observation(messages)
@@ -750,7 +763,8 @@ class CivilViolenceTests(SandboxTestCase):
                             if (row, column) not in occupied | adjacent
                         )
                         self.assertNotIn(
-                            list(destination), cast(list[list[int]], view["legal_destinations"])
+                            list(destination),
+                            cast(list[list[int]], view["empty_locations_in_view"]),
                         )
                         moved[identity] = destination
                     arguments: dict[str, object] = (
@@ -784,13 +798,13 @@ class CivilViolenceTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             self.assertIn("act", {tool.name for tool in info.output_tools})
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             view = observation(messages)
             if not planned:
                 origin = cast(list[int], cast(dict[str, object], view["self"])["location"])
                 candidates = [
                     (destination, cast(list[int], person["location"]))
-                    for destination in cast(list[list[int]], view["legal_destinations"])
+                    for destination in cast(list[list[int]], view["empty_locations_in_view"])
                     for person in cast(list[dict[str, object]], sim.snapshot()["citizens"])
                     if person["active"]
                     and person["location"] is not None
@@ -886,7 +900,7 @@ class CivilViolenceTests(SandboxTestCase):
         retried: set[int] = set()
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             view = observation(messages)
             if identity in planned:
                 target, destination = planned[identity]
@@ -908,8 +922,8 @@ class CivilViolenceTests(SandboxTestCase):
                         )
                     ]
                 )
-            targets = cast(list[list[int]], view["eligible_target_locations_if_staying"])
-            destinations = cast(list[list[int]], view["legal_destinations"])
+            targets = cast(list[list[int]], view["ordinary_active_citizen_locations_in_view"])
+            destinations = cast(list[list[int]], view["empty_locations_in_view"])
             pairs = [
                 (target, destination)
                 for destination in destinations
@@ -953,7 +967,7 @@ class CivilViolenceTests(SandboxTestCase):
         retried: set[int] = set()
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             if identity in planned:
                 destination = planned[identity]
                 self.assertIn("outcome='retried'", str(messages))
@@ -964,7 +978,7 @@ class CivilViolenceTests(SandboxTestCase):
                         ToolCallPart("act", {"destination": destination, "target_location": None})
                     ]
                 )
-            destinations = cast(list[list[int]], observation(messages)["legal_destinations"])
+            destinations = cast(list[list[int]], observation(messages)["empty_locations_in_view"])
             if not planned and destinations:
                 destination = destinations[0]
                 planned[identity] = destination
@@ -1008,9 +1022,7 @@ class CivilViolenceTests(SandboxTestCase):
                     targets: dict[int, list[int]] = targets,
                     observed: set[int] = observed,
                 ) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     observed.add(identity)
                     self.assertEqual(
                         {tool.name for tool in info.output_tools},
@@ -1021,17 +1033,21 @@ class CivilViolenceTests(SandboxTestCase):
                         & {tool.name for tool in info.function_tools}
                     )
                     instructions = cast(str, info.instructions)
-                    self.assertIn("Ordinary citizens use local counts", instructions)
-                    self.assertIn("They return inactive, then choose activity", instructions)
                     self.assertIn(
-                        "Citizen decisions" if role == "citizen" else "Police decisions",
+                        "Before moving, each free ordinary citizen counts other people",
+                        instructions,
+                    )
+                    self.assertIn("return inactive, then choose activity", instructions)
+                    self.assertIn(
+                        "Citizen actions" if role == "citizen" else "Police actions",
                         instructions,
                     )
                     view = observation(messages)
                     self.assertNotIn("terminal_action", view)
+                    self.assertEqual(view["jailed_citizen_count"], 0)
                     self.assertNotIn("eligible_targets", view)
+                    self.assertNotIn("eligible_target_locations_if_staying", view)
                     if role == "citizen":
-                        self.assertNotIn("eligible_target_locations_if_staying", view)
                         return ModelResponse(
                             parts=[ToolCallPart("act", {"active": True, "destination": None})]
                         )
@@ -1042,7 +1058,9 @@ class CivilViolenceTests(SandboxTestCase):
                                 ToolCallPart("act", {"destination": None, "target_location": None})
                             ]
                         )
-                    eligible = cast(list[list[int]], view["eligible_target_locations_if_staying"])
+                    eligible = cast(
+                        list[list[int]], view["ordinary_active_citizen_locations_in_view"]
+                    )
                     if eligible:
                         targets[identity] = eligible[0]
                     return ModelResponse(
@@ -1127,10 +1145,11 @@ class CivilViolenceTests(SandboxTestCase):
                     # and arrests keep participation. Each pair shares one moment.
                     moment = step - 1 if role == "citizen" else step
                     self.assertEqual(
-                        view["current_participation"], controlled[moment]["participation"]
+                        view["current_participation"],
+                        round(cast(float, controlled[moment]["participation"]), 3),
                     )
-                    self.assertEqual(view["reference_step_participation"], ref[moment])
-                    self.assertEqual(view["reference_final_participation"], ref[-1])
+                    self.assertEqual(view["reference_step_participation"], round(ref[moment], 3))
+                    self.assertEqual(view["reference_final_participation"], round(ref[-1], 3))
                 instructions = seen_instructions[0]
                 self.assertIn("0.05 held at every step earns 5 points", instructions)
                 self.assertNotIn("adds 100 points", instructions)
@@ -1156,7 +1175,8 @@ class CivilViolenceTests(SandboxTestCase):
         assert isinstance(citizen, CitizenAgent)
         view = citizen.observation()
         self.assertEqual(view["step"], 3)
-        self.assertEqual(view["current_participation"], before)
+        self.assertEqual(view["jailed_citizen_count"], 0)
+        self.assertEqual(view["current_participation"], round(before, 3))
         self.assertEqual(view["reference_step_participation"], 0.96)
         self.assertEqual(view["reference_final_participation"], 0.98)
 
@@ -1168,7 +1188,7 @@ class CivilViolenceTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal requests
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             if identity != poster:
                 return ModelResponse(
                     parts=[ToolCallPart("act", {"active": False, "destination": None})]
@@ -1213,9 +1233,9 @@ class CivilViolenceTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal first
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             targets = cast(
-                list[list[int]], observation(messages)["eligible_target_locations_if_staying"]
+                list[list[int]], observation(messages)["ordinary_active_citizen_locations_in_view"]
             )
             if first is None and targets:
                 first = identity

@@ -124,6 +124,11 @@ class CivilViolenceSim:
         self._actions: dict[int, Action] = {}
 
     @property
+    def jailed_citizen_count(self) -> int:
+        """All citizens in custody, including those excluded from scoring."""
+        return sum(c.location is None for c in self.citizens.values())
+
+    @property
     def participating_count(self) -> int:
         return sum(
             self.citizens[i].active or self.citizens[i].location is None

@@ -337,7 +337,12 @@ claimed, does not count toward those three.
         tools: FunctionToolset[AgentDepsT] = FunctionToolset()
 
         async def read_messages() -> MessagePage:
-            """Read the next page of unread messages from other model agents and mark it read."""
+            """Read the next page of unread messages from other model agents in chronological
+            order and mark them as read.
+
+            Each page contains up to 40,000 characters of complete messages. If more_available
+            is true, additional unread messages remain.
+            """
             return await self.board.read(session_id)
 
         async def post_message(text: str) -> int:

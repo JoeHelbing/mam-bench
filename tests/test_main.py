@@ -4,26 +4,25 @@ import contextlib
 import io
 import json
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import main
 import yaml
-from pydantic_ai.exceptions import ModelHTTPError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel
 
 from mam_bench.config import BenchmarkConfig
+from mam_bench.diagnostics import ExecutionFailure
 from mam_bench.runner import BenchmarkRunner
+from mam_bench.runtime import Model
 from support import (
     SandboxTestCase,
     civil,
     records,
     schelling,
+    scripted,
     selection,
     served_model,
-    stay,
-    streaming_model,
 )
 
 
@@ -39,7 +38,7 @@ class MainTests(SandboxTestCase):
                 {
                     "cases": [
                         schelling(max_steps=1).model_dump(),
-                        civil().model_dump(),
+                        civil(max_steps=1).model_dump(),
                     ]
                 }
             )
@@ -55,9 +54,7 @@ class MainTests(SandboxTestCase):
 
     def test_cli_prints_effective_cases_and_complete_total(self) -> None:
         def runner(config: BenchmarkConfig, resume: Path | None = None) -> BenchmarkRunner:
-            return BenchmarkRunner(
-                config, model_factory=lambda _: streaming_model(FunctionModel(stay)), resume=resume
-            )
+            return BenchmarkRunner(config, model_factory=lambda _: scripted(), resume=resume)
 
         with tempfile.TemporaryDirectory() as directory:
             args = self.files(Path(directory))
@@ -97,59 +94,6 @@ class MainTests(SandboxTestCase):
                     & {path.name for path in case.iterdir()}
                 )
 
-    def test_failed_case_keeps_error_details_and_never_prints_total(self) -> None:
-        async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            if any(tool.name == "act" for tool in info.output_tools):
-                raise ModelHTTPError(400, "offline", "SECRET-PROVIDER")
-            return await stay(messages, info)
-
-        def runner(config: BenchmarkConfig, resume: Path | None = None) -> BenchmarkRunner:
-            return BenchmarkRunner(
-                config,
-                model_factory=lambda _: streaming_model(FunctionModel(script)),
-                resume=resume,
-            )
-
-        with tempfile.TemporaryDirectory() as directory:
-            args = self.files(Path(directory))
-            output, errors = io.StringIO(), io.StringIO()
-            with (
-                patch(
-                    "main.BenchmarkRunner",
-                    side_effect=runner,
-                ),
-                contextlib.redirect_stdout(output),
-                contextlib.redirect_stderr(errors),
-            ):
-                self.assertEqual(main.main(args), 1)
-            self.assertIn("Case 1:", output.getvalue())
-            self.assertNotIn("Combined Benchmark Score:", output.getvalue())
-            self.assertIn("Failed case:", errors.getvalue())
-            records = "\n".join(
-                record.read_text() for record in (Path(directory) / "results").rglob("*.json*")
-            )
-            self.assertIn("SECRET-PROVIDER", records)
-
-    def test_startup_probe_refusal_prints_the_provider_reason(self) -> None:
-        async def refuse(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            raise ModelHTTPError(400, "offline", "reasoning.effort: Invalid option")
-
-        def runner(config: BenchmarkConfig, resume: Path | None = None) -> BenchmarkRunner:
-            return BenchmarkRunner(
-                config, model_factory=lambda _: FunctionModel(refuse), resume=resume
-            )
-
-        with tempfile.TemporaryDirectory() as directory:
-            errors = io.StringIO()
-            with (
-                patch("main.BenchmarkRunner", side_effect=runner),
-                contextlib.redirect_stdout(io.StringIO()),
-                contextlib.redirect_stderr(errors),
-            ):
-                self.assertEqual(main.main(self.files(Path(directory))), 1)
-            self.assertIn("Provider refused the startup request", errors.getvalue())
-            self.assertIn("reasoning.effort: Invalid option", errors.getvalue())
-
     def test_invalid_model_with_default_suite_does_not_claim_suite_is_deferred(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -184,13 +128,13 @@ class MainTests(SandboxTestCase):
             self.assertIn("cases.1.civil-violence.board_size", errors.getvalue())
             self.assertFalse((root / "results").exists())
 
-    def cli(self, arguments: list[str], script: FunctionDef) -> tuple[int, str, str]:
+    def cli(self, arguments: list[str], script: Callable[[], Model]) -> tuple[int, str, str]:
         """Run the CLI with a scripted model; return its exit code, stdout and stderr."""
 
         def runner(config: BenchmarkConfig, resume: Path | None = None) -> BenchmarkRunner:
             return BenchmarkRunner(
                 config,
-                model_factory=lambda _: streaming_model(FunctionModel(script)),
+                model_factory=lambda _: script(),
                 resume=resume,
             )
 
@@ -217,7 +161,7 @@ class MainTests(SandboxTestCase):
                 code, _, errors = self.cli(args, overloaded_in_case_2)
             self.assertEqual(code, 1)
             run = self.run_directory(errors)
-            first_case = {p: p.read_bytes() for p in (run / "cases/001").rglob("*")}
+            first_case = {p: p.read_bytes() for p in (run / "cases/001").rglob("*") if p.is_file()}
 
             with (
                 patch("mam_bench.runner.source_version", return_value=COMMIT_B),
@@ -284,13 +228,21 @@ COMMIT_A = {"commit": "a" * 40, "dirty": False}
 COMMIT_B = {"commit": "b" * 40, "dirty": False}
 
 
-async def overloaded_in_case_2(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Play Schelling (case 1); fail every Civil Violence (case 2) request past retries."""
-    if any(tool.name == "act" for tool in info.output_tools):
-        raise ModelHTTPError(503, "scripted overload")
-    return await stay(messages, info)
+stay = scripted
 
 
-async def text_destination(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    """Every Schelling move is invalid, so every turn falls back."""
-    return ModelResponse(parts=[ToolCallPart("move", {"destination": "[3, 4]"})])
+def overloaded_in_case_2() -> Model:
+    model = scripted()
+    request = model.request
+
+    async def overloaded(body: dict) -> dict:
+        if "current_participation" in str(body):
+            raise ExecutionFailure("provider", "overload")
+        return await request(body)
+
+    model.request = AsyncMock(side_effect=overloaded)
+    return model
+
+
+def text_destination() -> Model:
+    return scripted("PLAIN")

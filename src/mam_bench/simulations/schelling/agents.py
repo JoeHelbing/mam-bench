@@ -4,65 +4,48 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
-from pydantic_ai import Agent as ModelInterface
-from pydantic_ai import ModelRetry, RunContext, ToolOutput
-from pydantic_ai.capabilities import ProcessEventStream
 
-from mam_bench.sessions import Stopped, stream_responses
-from mam_bench.simulations import reference_prompt, reference_view, render_map, visible_axis
+from mam_bench.board import Coordinate, render_map, visible_axis
+from mam_bench.sessions import Player
+from mam_bench.simulations import reference_prompt, reference_view
 
 if TYPE_CHECKING:
-    from mam_bench.runtime import CaseRuntime
-
     from .simulation import SchellingSim
-
-
-class Move(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-    row: int = Field(strict=True, ge=0)
-    column: int = Field(strict=True, ge=0)
-
-
-class Stay(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-
-type Action = Move | Stay
 
 
 class SimulationAgent:
     def __init__(self, simulation: SchellingSim, agent_id: int) -> None:
         self.simulation = simulation
+        self.board = simulation.board
         self.agent_id = agent_id
 
     @property
     def position(self) -> int:
-        return int(self.simulation.board.locations[self.agent_id])
+        return int(self.simulation.metrics.locations[self.agent_id])
 
     @property
     def agent_type(self) -> int:
-        return int(self.simulation.board.types[self.agent_id])
+        return int(self.simulation.metrics.types[self.agent_id])
 
-    async def choose_action(self) -> Action:
+    async def choose_action(self) -> Coordinate | None:
         raise NotImplementedError
 
 
 class OrdinaryAgent(SimulationAgent):
     def improving_destinations(self) -> NDArray[np.int64]:
-        board = self.simulation.board
-        if board.satisfaction().flat[self.position]:
+        metrics = self.simulation.metrics
+        if metrics.satisfaction().flat[self.position]:
             return np.array([], dtype=np.int64)
         radius = self.simulation.settings.vision_radius
-        vacancies = np.array(sorted(self.simulation.available), dtype=np.int64)
-        candidates = vacancies[board.distances(self.position, vacancies) <= radius]
-        a, b = board.neighbor_counts()
+        size = self.board.size
+        vacancies = self.board.flat_vacancies()
+        candidates = vacancies[self.board.distances(self.position, vacancies) <= radius]
+        a, b = metrics.neighbor_counts()
         current_a, current_b = int(a.flat[self.position]), int(b.flat[self.position])
         current_total = current_a + current_b
         current_same = current_a if self.agent_type == 1 else current_b
         same = np.zeros(len(candidates), dtype=np.int16)
         total = np.zeros(len(candidates), dtype=np.int16)
-        size = self.simulation.settings.board_size
         for dr in (-1, 0, 1):
             for dc in (-1, 0, 1):
                 if not (dr or dc):
@@ -70,11 +53,11 @@ class OrdinaryAgent(SimulationAgent):
                 neighbors = ((candidates // size + dr) % size) * size + (
                     candidates % size + dc
                 ) % size
-                known = (board.distances(self.position, neighbors) <= radius) & (
+                known = (self.board.distances(self.position, neighbors) <= radius) & (
                     neighbors != self.position
                 )
                 kinds = np.zeros(len(candidates), dtype=np.uint8)
-                kinds[known] = board.cells.flat[neighbors[known]]
+                kinds[known] = metrics.cells.flat[neighbors[known]]
                 total += kinds != 0
                 same += kinds == self.agent_type
         # Unknown cells are excluded; no known occupied neighbors predicts quality one.
@@ -82,35 +65,20 @@ class OrdinaryAgent(SimulationAgent):
         same[empty], total[empty] = 1, 1
         return candidates[same * current_total > current_same * total]
 
-    def propose_action(self) -> Action:
+    def propose_action(self) -> Coordinate | None:
         candidates = self.improving_destinations()
         if not len(candidates):
-            return Stay()
-        distances = self.simulation.board.distances(self.position, candidates)
+            return None
+        distances = self.board.distances(self.position, candidates)
         nearest = candidates[distances == distances.min()]
         rng = self.simulation.scheduler.rng(
             self.simulation.steps, "schelling", self.agent_id, "movement"
         )
         destination = int(nearest[0] if len(nearest) == 1 else rng.choice(nearest))
-        row, column = divmod(destination, self.simulation.settings.board_size)
-        return Move(row=row, column=column)
+        return divmod(destination, self.board.size)
 
-    async def choose_action(self) -> Action:
+    async def choose_action(self) -> Coordinate | None:
         return self.propose_action()
-
-
-async def _move(
-    ctx: RunContext[ModelControlledAgent], destination: tuple[StrictInt, StrictInt] | None
-) -> Action:
-    """Move to destination [row, column], or pass null to stay."""
-    if destination is None:
-        action: Action = Stay()
-    else:
-        row, column = destination
-        if row < 0 or column < 0:
-            raise ModelRetry("coordinates must be nonnegative")
-        action = Move(row=row, column=column)
-    return await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, action)
 
 
 def _type_label(agent_type: int) -> str:
@@ -160,41 +128,27 @@ No known occupied neighbors predicts a share of one.
 
 Schelling actions
 
-Call move(destination=[row, column]) to move or move(destination=null)
-to stay. Your move need not improve your own satisfaction.
+Use mam move ROW COL to move or omit it to stay. Your move need not
+improve your own satisfaction.
 
 You may move to any cell that was empty at the start of your
 step and is still unclaimed, even outside your view. The list
 empty_locations_in_view covers only visible vacancies. Another agent
 may claim a listed cell before your action arrives.
 
-A move rejected because its destination is occupied or already claimed
-is not a counted failure. The request and time limits still apply.
-If your turn ends without an accepted action, you stay in place.
-
 Case settings
 
 {settings.model_dump_json(exclude={"seed"})}"""
 
 
-class ModelControlledAgent(SimulationAgent):
-    @staticmethod
-    def model_interface(runtime: CaseRuntime) -> ModelInterface[ModelControlledAgent, Action]:
-        interface: ModelInterface[ModelControlledAgent, Action] = ModelInterface(
-            runtime.model,
-            deps_type=ModelControlledAgent,
-            output_type=[ToolOutput(_move, name="move")],
-            retries=5,
-            end_strategy="graceful",
-            capabilities=[ProcessEventStream(stream_responses)],
-        )
-        return interface
+class ModelControlledAgent(SimulationAgent, Player):
+    def instructions(self) -> str:
+        return _instructions(self)
 
     def observation(self) -> dict[str, object]:
-        simulation, board = self.simulation, self.simulation.board
-        size = simulation.settings.board_size
-        row, column = divmod(self.position, size)
-        at = {int(position): identity for identity, position in enumerate(board.locations)}
+        simulation = self.simulation
+        size = self.board.size
+        row, column = self.board.position(self.agent_id)
         a_agents: list[list[int]] = []
         b_agents: list[list[int]] = []
         empty_locations: list[list[int]] = []
@@ -206,11 +160,11 @@ class ModelControlledAgent(SimulationAgent):
             for c in columns:
                 if (r, c) == (row, column):
                     continue
-                identity = at.get(r * size + c)
+                identity = self.board.at((r, c), observer=self.agent_id)
                 if identity is None:
                     empty_locations.append([r, c])
                     continue
-                agent_type = _type_label(int(board.types[identity]))
+                agent_type = _type_label(int(simulation.metrics.types[identity]))
                 if identity in simulation.controlled_agent_ids:
                     controlled_agents.append(
                         {"id": identity, "type": agent_type, "location": [r, c]}
@@ -224,7 +178,7 @@ class ModelControlledAgent(SimulationAgent):
             **reference_view(
                 "homophily",
                 simulation.steps + 1,
-                board.homophily,
+                simulation.metrics.homophily,
                 simulation.reference_homophily,
                 simulation.steps,
             ),
@@ -240,28 +194,7 @@ class ModelControlledAgent(SimulationAgent):
             "rendered_map": render_map((row, column), radius, size, symbols),
         }
 
-    async def choose_action(self) -> Action:
-        simulation = self.simulation
-        # Ordinary-choice randomness has its own addressed slot. Leaving it unused
-        # cannot shift another agent's draws, even after the paired states diverge.
-        sessions, runtime = simulation.sessions, simulation.runtime
-        assert sessions is not None and runtime is not None
-        turn = await sessions.run_turn(
-            str(self.agent_id), self.observation(), instructions=_instructions(self), deps=self
-        )
-        if isinstance(turn, Stopped):
-            action: Action = Stay()
-            runtime.writer.append(
-                "turns.jsonl",
-                {
-                    "step": simulation.steps + 1,
-                    "agent_id": self.agent_id,
-                    "reason": turn.reason,
-                    "fallback": {"action": "stay"},
-                },
-            )
-        else:
-            action = turn.value
-        if runtime.fallbacks is not None:
-            runtime.fallbacks.record(turn.reason if isinstance(turn, Stopped) else None)
-        return action
+    async def choose_action(self) -> None:
+        sessions = self.simulation.sessions
+        assert sessions is not None
+        await sessions.run(self.agent_id)

@@ -10,14 +10,13 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, computed_field
-from pydantic_ai.models import Model
 
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.config import BenchmarkConfig, ModelSelection
 from mam_bench.diagnostics import ExecutionFailure, failure_trace
 from mam_bench.model_setup import ResolvedModelSetup, probe_request, resolve_model_setup
 from mam_bench.qualification import FallbackLedger
-from mam_bench.runtime import CaseRuntime, create_model
+from mam_bench.runtime import CaseRuntime, Model, create_model
 from mam_bench.simulations.civil_violence.results import EvaluationResult as CivilViolenceResult
 from mam_bench.simulations.civil_violence.simulation import CivilViolenceSim
 from mam_bench.simulations.schelling.results import EvaluationResult as SchellingResult
@@ -105,7 +104,7 @@ def load_incomplete_run(directory: Path) -> BenchmarkConfig:
 
 
 def _create_model(setup: ResolvedModelSetup) -> Model:
-    return create_model(setup.selection, setup.context_window_tokens)
+    return create_model(setup.selection)
 
 
 class BenchmarkRunner:
@@ -192,6 +191,7 @@ class BenchmarkRunner:
             self.output_directory = self.resume
         writer: ArtifactWriter | None = None
         case_writer: ArtifactWriter | None = None
+        model: Model | None = None
         case_index: int | None = None
         try:
             writer = ArtifactWriter(self.output_directory, existing=self.resume is not None)
@@ -215,6 +215,7 @@ class BenchmarkRunner:
                 for index, result in enumerate(self.results):
                     on_case(index, result)
             model = self.model_factory(setup)
+            model.track(writer)
             await probe_request(model, setup.selection.settings)
             for case_index, settings in enumerate(self.config.cases[first:], start=first):
                 case_writer = ArtifactWriter(
@@ -289,3 +290,6 @@ class BenchmarkRunner:
             if not isinstance(error, Exception):
                 raise
             raise BenchmarkRunFailure(case_index, kind) from error
+        finally:
+            if model is not None:
+                await model.client.close()

@@ -12,7 +12,7 @@ from mam_bench.simulations.schelling.settings import SchellingSettings
 
 
 class AgentSettings(BaseModel):
-    """How MAM-Bench calls PydanticAI agents."""
+    """Freehand provider and turn settings."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
@@ -23,8 +23,8 @@ class AgentSettings(BaseModel):
     reasoning_effort: str | None = Field(default=None, min_length=1)
     max_completion_tokens: int | None = Field(default=None, gt=0)
     tool_choice: Literal["required", "auto"] | None = None
-    strict_parameterless_tools: bool = Field(default=False, strict=True)
-    timeout_seconds: float = Field(default=3_600.0, gt=0)
+    timeout_seconds: float = Field(default=300.0, gt=0)
+    run_output_tokens: int = Field(default=100_000_000, gt=0, strict=True)
     compaction_trigger_fraction: float = Field(default=0.7, gt=0, lt=1)
     compaction_tail_tokens: int | None = Field(default=None, ge=0)
     summary_completion_tokens: int | None = Field(default=None, gt=0)
@@ -58,7 +58,7 @@ class RepetitionDetection(BaseModel):
 
 
 class ModelSelection(BaseModel):
-    """Validate existing model YAML; native PydanticAI models own requests."""
+    """Validate existing model YAML; the host owns provider requests."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 

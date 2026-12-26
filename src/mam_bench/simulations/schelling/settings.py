@@ -4,12 +4,14 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from mam_bench.board import BoardSize
+
 
 class SchellingSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     simulation: Literal["schelling"]
-    board_size: int = Field(strict=True, ge=3, le=255)
+    board_size: BoardSize
     tolerance: float = Field(strict=True, ge=0, le=1)
     vacancy_fraction: float = Field(strict=True, ge=0, le=1)
     seed: int = Field(strict=True, ge=0)

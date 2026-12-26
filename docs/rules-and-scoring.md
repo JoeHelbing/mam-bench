@@ -1,7 +1,7 @@
 # Rules and scores
 
 Model results describe the model as served: available context and omitted sampling
-and reasoning settings come from its endpoint. Action and history-summary output
+and reasoning settings come from its endpoint. For vLLM and OpenRouter, action and history-summary output
 caps default to one quarter of the discovered serving context, bounded by any
 reported provider output limit; explicit YAML caps override these defaults.
 A server configuration change can therefore change results even when model YAML
@@ -41,14 +41,18 @@ ordinary identities; ready actions claim immediately and all moves settle
 together. Both worlds run to the configured horizon with no early stop.
 
 Each turn starts with one JSON observation. The same snapshot is available
-through `observe()` and `observation.json`. The `self` record identifies the
+through `mam observe`, Python's `observe()`, and `observation.json`. Accepted
+actions refresh these views for the acting agent. Other agents still see
+the phase-start board until settlement. The `self` record identifies the
 observer. The local `rendered_map` uses absolute row and column labels that
 wrap at the edges. It marks the observer with `@`, vacancies with `.`, and
 other model agents with their symbol and ID (for example, `B#170`).
 Only `other_model_controlled_agents_in_view` includes other agents' IDs.
 `empty_locations_in_view` lists visible vacancies. A listed cell can be
 claimed during the turn, and an unseen vacancy can still be a valid move.
-`message_board.unread_count_at_turn_start` excludes the observer's posts.
+`message_board.unread_count_at_turn_start` counts unread posts from other
+agents across the observer's SwarmChat conversations when the turn opens.
+It stays fixed until the next turn, even if the agent reads or receives posts.
 Observation metrics round to three decimal places. Scores and saved
 trajectories retain full precision.
 
@@ -75,7 +79,7 @@ earns 5 points.
 
 Civil Violence retains binary, epsilon-free Cascade activation, one-cell
 movement for ordinary agents, citizen settlement before police observation,
-atomic movement/arrest reservations, and off-grid custody on a
+separate movement and arrest claims, and off-grid custody on a
 single-occupancy torus. Released citizens start the round inactive and choose
 activity and movement on their citizen turn. Model-controlled citizens and
 police may move to any unclaimed phase-start vacancy, even outside their local
@@ -111,17 +115,22 @@ A favorable difference of 0.05 held at every step earns 5 points; scores are
 signed and unclamped. The outcome record saves time to revolution: the first
 completed step with at least 95% participation. The run continues past it.
 Arrest alone does not reduce participation. A jailed model citizen
-retains its identity, session, private workspace, and shared-board access, receives an
-explicit jailed observation, and ends its communication-only turn with `defer`.
+retains its identity, session, private workspace, and SwarmChat access, receives an
+explicit jailed observation, and ends its communication-only turn with `mam end`.
 Physical actions retry; ordinary jailed citizens defer automatically.
 
 The Combined Benchmark Score sums every case's signed score, including negative
 values, without averaging or additional weights. Compare totals only for the
 same suite and scoring version.
 
-A model-controlled turn that ends without a valid action falls back. Provider
-errors never cause a fallback: they are retried for many minutes, and if a
-request still fails, the run stops as incomplete and can be resumed. A run
+The controlled cohort shares five minutes by default after workspace setup.
+An agent may commit one move and privately observe from that position. Others
+still see the phase-start occupancy. A free citizen may commit activity once.
+Police may arrest once from their final position. Claims are irrevocable.
+Ending early leaves unspecified choices at stay, current activity or no arrest.
+
+A turn without `mam end` counts as a fallback even after a partial commitment.
+Provider errors that surface before the deadline stop the run as incomplete. A run
 whose fallbacks exceed 10% of its turns **fails**: the model cannot play the
 benchmark, and the run gets no score, not even zero. The run also stops early
 when its failure is certain (fallbacks above 10% of every possible turn) or

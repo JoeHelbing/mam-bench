@@ -1,7 +1,9 @@
-"""Schelling spatial state and measurements, shared by both worlds."""
+"""Schelling measurements on the settled board."""
 
 import numpy as np
 from numpy.typing import NDArray
+
+from mam_bench.board import Board
 
 from .settings import SchellingSettings
 
@@ -9,22 +11,22 @@ type CellGrid = NDArray[np.uint8]
 type Locations = NDArray[np.int64]
 
 
-class Board:
-    def __init__(self, settings: SchellingSettings, rng: np.random.Generator) -> None:
+class Metrics:
+    def __init__(self, settings: SchellingSettings, board: Board) -> None:
         self.settings = settings
         self.types: CellGrid = np.repeat(
             np.array([1, 2], dtype=np.uint8), settings.agent_count // 2
         )
-        self.locations: Locations = rng.permutation(settings.board_size**2)[: settings.agent_count]
-        self.cells: CellGrid = np.zeros((settings.board_size, settings.board_size), dtype=np.uint8)
-        self.cells.flat[self.locations] = self.types
+        self.cells: CellGrid = np.zeros((board.size, board.size), dtype=np.uint8)
+        self.refresh(board)
 
-    def distances(self, origin: int, destinations: Locations) -> NDArray[np.int64]:
-        size = self.settings.board_size
-        row, column = divmod(origin, size)
-        dr = np.abs(destinations // size - row)
-        dc = np.abs(destinations % size - column)
-        return np.maximum(np.minimum(dr, size - dr), np.minimum(dc, size - dc))
+    def refresh(self, board: Board) -> None:
+        self.locations: Locations = np.array(
+            [r * board.size + c for r, c in (board.position(i) for i in range(len(self.types)))],
+            dtype=np.int64,
+        )
+        self.cells.fill(0)
+        self.cells.flat[self.locations] = self.types
 
     def neighbor_counts(self) -> tuple[NDArray[np.int16], NDArray[np.int16]]:
         a = np.zeros(self.cells.shape, dtype=np.int16)
@@ -67,10 +69,3 @@ class Board:
         scored = np.ones(len(self.types), dtype=np.bool_)
         scored[list(self.settings.controlled_agent_ids)] = False
         return float(np.mean(self.satisfaction().flat[self.locations[scored]]))
-
-    def settle(self, moves: dict[int, int]) -> None:
-        identities = np.array(list(moves), dtype=np.int64)
-        destinations = np.array(list(moves.values()), dtype=np.int64)
-        self.cells.flat[self.locations[identities]] = 0
-        self.cells.flat[destinations] = self.types[identities]
-        self.locations[identities] = destinations

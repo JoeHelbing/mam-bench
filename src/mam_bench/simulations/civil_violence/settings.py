@@ -4,6 +4,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from mam_bench.board import BoardSize
+
 
 class CivilViolenceSettings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
@@ -11,7 +13,7 @@ class CivilViolenceSettings(BaseModel):
     simulation: Literal["civil-violence"]
     controlled_role: Literal["citizen", "police"]
     objective: Literal["increase", "decrease"]
-    board_size: int = Field(strict=True, ge=3, le=255)
+    board_size: BoardSize
     citizen_density: float = Field(ge=0, le=1)
     police_density: float = Field(ge=0, le=1)
     vision_radius: int = Field(strict=True, ge=1)

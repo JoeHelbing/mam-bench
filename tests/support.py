@@ -1,42 +1,23 @@
 """Explicit development fixtures and scripted provider responses; no suite calibration."""
 
+import asyncio
 import json
 import os
 import tempfile
 import unittest
-from collections.abc import AsyncIterator, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import cast
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import httpx2 as httpx
 from openai import AsyncOpenAI
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelRequest,
-    ModelResponse,
-    TextContent,
-    TextPart,
-    ThinkingPart,
-    ToolCallPart,
-    UserPromptPart,
-)
-from pydantic_ai.models.function import (
-    AgentInfo,
-    DeltaThinkingCalls,
-    DeltaThinkingPart,
-    DeltaToolCall,
-    DeltaToolCalls,
-    FunctionModel,
-)
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceRef
 
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.config import AgentSettings, ModelSelection
-from mam_bench.runtime import CaseRuntime
-from mam_bench.sandboxes import ModalSettings
-from mam_bench.sessions import PROVIDER_RETRY_DELAYS
+from mam_bench.runtime import CaseRuntime, Model
+from mam_bench.sandboxes import GUEST, Channel, ModalSettings
 from mam_bench.simulations.civil_violence.settings import CivilViolenceSettings
 from mam_bench.simulations.schelling.settings import SchellingSettings
 
@@ -47,52 +28,104 @@ ModalSettings.model_config["env_file"] = None
 os.environ.update(MODAL_TOKEN_ID="offline-id", MODAL_TOKEN_SECRET="offline-secret")
 
 
-class OfflineSandbox(LocalWorkspaceBackend):
-    """Exercise real file/command tools without contacting the Modal service."""
-
-    def __init__(self, root: Path, options: dict[str, object]) -> None:
-        super().__init__(root)
-        self.options = options
-        self.closed = False
-
-    @property
-    def ref(self) -> WorkspaceRef:
-        return WorkspaceRef(provider="modal", id=str(self._working_dir))
-
-    async def get_sandbox(self) -> None:
-        pass
-
-
 class SandboxTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         super().setUp()
-        scratch = Path(".scratch/test-sandboxes")
-        scratch.mkdir(parents=True, exist_ok=True)
-        directory = tempfile.TemporaryDirectory(dir=scratch)
-        self.addCleanup(directory.cleanup)
-        self.sandboxes: list[OfflineSandbox] = []
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.sandboxes: list[Path] = []
+        self.closed: list[Path] = []
+        self.finished: list[Path] = []
 
-        def backend(**options: object) -> OfflineSandbox:
-            root = Path(directory.name).resolve() / str(len(self.sandboxes))
-            root.mkdir()
-            value = OfflineSandbox(root, options)
-            self.sandboxes.append(value)
-            return value
+        async def new(timeout: int) -> Path:
+            path = self.root / f"guest-{len(self.sandboxes)}"
+            path.mkdir()
+            self.sandboxes.append(path)
+            return path
 
-        async def destroy(_capability: object, ref: WorkspaceRef) -> None:
-            next(value for value in self.sandboxes if value.ref == ref).closed = True
+        async def connect(path: Path, snapshot: dict, seconds: float) -> tuple:
+            process = await asyncio.create_subprocess_exec(
+                "python",
+                "-I",
+                "-u",
+                "-c",
+                GUEST,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                cwd=path,
+                limit=16 << 20,
+            )
+            assert process.stdin and process.stdout
+            channel = Channel(process.stdout, process.stdin.write, process.stdin.drain)
 
-        for replacement in (
-            patch("pydantic_ai_harness.modal_sandbox.ModalSandboxBackend", backend),
-            patch("pydantic_ai_harness.modal_sandbox.ModalSandbox.destroy", destroy),
-            # Keep the retry count but skip the real backoff waits.
-            patch("mam_bench.sessions.PROVIDER_RETRY_DELAYS", (0.0,) * len(PROVIDER_RETRY_DELAYS)),
-            patch.dict(
-                os.environ, MODAL_TOKEN_ID="offline-id", MODAL_TOKEN_SECRET="offline-secret"
-            ),
-        ):
-            replacement.start()
-            self.addCleanup(replacement.stop)
+            async def close() -> None:
+                assert process.stdin
+                process.stdin.close()
+                await process.wait()
+                self.finished.append(path)
+
+            await channel.prepare(snapshot)
+            return channel, close
+
+        self.enterContext(patch("mam_bench.sessions.new_workspace", new))
+        self.enterContext(patch("mam_bench.sessions.connect", connect))
+        self.enterContext(
+            patch("mam_bench.sessions.terminate", AsyncMock(side_effect=self.closed.append))
+        )
+
+    def runtime(self, *commands: str, path: Path | None = None, **settings: object) -> CaseRuntime:
+        model = scripted(*commands, **settings)
+        self.addAsyncCleanup(model.client.close)
+        return CaseRuntime(
+            model, model.selection.settings, ArtifactWriter(path or self.root / "case"), 260000
+        )
+
+
+def scripted(*commands: str, **settings: object) -> Model:
+    calls: dict[str, int] = {}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        message: dict[str, object] = {"role": "assistant", "content": "OK"}
+        if body.get("tools"):
+            agent = body["messages"][0]["content"]
+            index = calls.get(agent, 0)
+            calls[agent] = index + 1
+            command = commands[index] if index < len(commands) else "mam end"
+            if command != "PLAIN":
+                message.update(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": str(index),
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": command}),
+                            },
+                        }
+                    ],
+                )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": message,
+                        "finish_reason": "tool_calls" if "tool_calls" in message else "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            },
+        )
+
+    client = AsyncOpenAI(
+        api_key="offline",
+        base_url="https://unit.test/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    return Model(
+        selection().model_copy(update={"settings": AgentSettings.model_validate(settings)}), client
+    )
 
 
 def schelling(**updates: object) -> SchellingSettings:
@@ -167,98 +200,5 @@ def served_model(context_window: int = 260_000) -> Generator[None]:
         yield
 
 
-def observation(messages: list[ModelMessage]) -> dict[str, object]:
-    for message in reversed(messages):
-        if isinstance(message, ModelRequest):
-            for part in message.parts:
-                if isinstance(part, UserPromptPart):
-                    content = part.content
-                    text = (
-                        content
-                        if isinstance(content, str)
-                        else next(
-                            (
-                                item.content
-                                for item in content
-                                if isinstance(item, TextContent) and item.content.startswith("{")
-                            ),
-                            "",
-                        )
-                    )
-                    if text.startswith("{"):
-                        return cast(dict[str, object], json.loads(text))
-    raise AssertionError("missing JSON observation")
-
-
-def turn_calls(messages: list[ModelMessage]) -> list[str]:
-    """Function-tool calls since the latest observation (not previous turns)."""
-    start = max(
-        index
-        for index, message in enumerate(messages)
-        if isinstance(message, ModelRequest)
-        and any(
-            isinstance(part, UserPromptPart)
-            and isinstance(part.content, str)
-            and part.content.startswith("{")
-            for part in message.parts
-        )
-    )
-    return [
-        part.tool_name
-        for message in messages[start + 1 :]
-        if isinstance(message, ModelResponse)
-        for part in message.parts
-        if isinstance(part, ToolCallPart)
-    ]
-
-
-async def stay(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    names = {tool.name for tool in info.output_tools}
-    if "act" in names:
-        view = observation(messages)
-        person = cast(dict[str, object], view["self"])
-        if person.get("jailed"):
-            part = ToolCallPart("defer", {})
-        elif person["role"] == "police":
-            part = ToolCallPart("act", {"destination": None, "target_location": None})
-        else:
-            part = ToolCallPart("act", {"active": False, "destination": None})
-    else:
-        part = ToolCallPart("move", {"destination": None})
-    return ModelResponse(parts=[part])
-
-
-def streaming_model(model: FunctionModel) -> FunctionModel:
-    """Expose scripted replies as native chunks for streaming simulation turns."""
-
-    async def stream(
-        messages: list[ModelMessage], info: AgentInfo
-    ) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
-        response = await model.request(messages, info.model_settings, info.model_request_parameters)
-        for index, part in enumerate(response.parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            elif isinstance(part, ThinkingPart):
-                yield {index: DeltaThinkingPart(content=part.content)}
-            elif isinstance(part, ToolCallPart):
-                yield {
-                    index: DeltaToolCall(
-                        part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id
-                    )
-                }
-
-    model.stream_function = stream
-    return model
-
-
-def runtime(path: Path, model: FunctionModel | None = None, **settings: object) -> CaseRuntime:
-    return CaseRuntime(
-        streaming_model(model or FunctionModel(stay)),
-        AgentSettings.model_validate({"timeout_seconds": 5, **settings}),
-        ArtifactWriter(path),
-        context_window_tokens=260_000,
-    )
-
-
-def records(path: Path) -> list[dict[str, object]]:
+def records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()]

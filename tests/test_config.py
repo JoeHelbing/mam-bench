@@ -175,28 +175,12 @@ class ConfigurationTests(unittest.TestCase):
         ]
         self.assertEqual([case.model_dump() for case in config.cases], expected)
 
-    def test_model_yaml_selects_strict_parameterless_tools_per_run(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            model_path, suite_path = root / "model.yaml", root / "suite.yaml"
-            suite_path.write_text(yaml.safe_dump({"cases": [schelling().model_dump()]}))
-            model = selection().model_dump()
-            model["settings"] = {"tool_choice": "auto", "strict_parameterless_tools": True}
-            model_path.write_text(yaml.safe_dump(model))
-            loaded = load_benchmark_config(model_path, suite_path, output_directory=root)
-            self.assertEqual(loaded.model.settings.tool_choice, "auto")
-            self.assertTrue(loaded.model.settings.strict_parameterless_tools)
-
-            model["settings"] = {"tool_choice": "required"}
-            model_path.write_text(yaml.safe_dump(model))
-            loaded = load_benchmark_config(model_path, suite_path, output_directory=root)
-            self.assertFalse(loaded.model.settings.strict_parameterless_tools)
-
-            for invalid in ("true", 1):
-                with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
-                    model["settings"] = {"strict_parameterless_tools": invalid}
-                    model_path.write_text(yaml.safe_dump(model))
-                    load_benchmark_config(model_path, suite_path, output_directory=root)
+    def test_shared_clock_and_run_budget(self) -> None:
+        self.assertEqual(selection().settings.timeout_seconds, 300)
+        self.assertEqual(selection().settings.run_output_tokens, 100_000_000)
+        for invalid in (0, -1, True, "100"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                AgentSettings.model_validate({"run_output_tokens": invalid})
 
     def test_float_proportions_and_vacancy_rounding(self) -> None:
         for field in ("tolerance", "vacancy_fraction"):

@@ -4,6 +4,7 @@
 <output>/<timestamp>-<uuid>/
   config.json                   # original requested model and suite
   effective-model.json          # requested settings, request setup, serving facts
+  budget.jsonl                   # output reservations and refunds across attempts
   attempts.jsonl                # one record per attempt: source commit, cases run
   completed-cases.jsonl         # attempt, fallback counts, and result per case
   benchmark.json                 # complete runs only; calculated total_score
@@ -13,9 +14,9 @@
     telemetry/
     cases/002/                   # the unfinished case, as that attempt left it
   telemetry/
-    traces.jsonl                 # native agent/model/tool spans, including content
+    traces.jsonl                 # benchmark spans
     logs.jsonl                   # correlated package logs
-    metrics.jsonl                # native GenAI metrics, delta temporality
+    metrics.jsonl                # input and output tokens, delta temporality
   cases/001/
     config.json
     ordinary.jsonl
@@ -23,8 +24,10 @@
     ordinary-outcome.json         # retained even if the controlled world fails
     controlled-outcome.json
     result.json                  # one simulation-owned result, including score
-    messages.jsonl               # shared message board posts, when any are posted
-    turns.jsonl                  # exhausted-turn reason and fallback, when needed
+    agents/<id>/                 # Freehand state, transcript, journal
+    chat/                        # private SwarmChat store and attachments
+    events.jsonl                 # host-side interaction log
+    turns.jsonl                  # every completed model turn
     failure.json                 # failed case, when storage permits
 ```
 
@@ -43,134 +46,43 @@ the catalog's reasoning options beside the requested effort, and an unadvertised
 effort logs `reasoning_effort.unadvertised` without stopping the run, because
 OpenRouter can remap such efforts silently. Before any case starts, one probe
 request with the run's settings must succeed; a refusal stops setup with kind
-`provider_probe` and the provider's reason. The probe is not instrumented, so
-run statistics exclude it. Native CLI telemetry records request/token/cache
-usage, including summary calls and requests completed before a later failure.
-An absent or zero cache-token count does not establish a measured cache miss.
-Native model spans retain per-response usage. Direct library users can
-enable telemetry with `collect_telemetry`; simulations do not write a separate
-usage artifact.
+`provider_probe` and the provider's reason.
 
-`Agent.instrument_all()` is the single source of saved agent data: prompts,
-replies, returned reasoning, tool arguments/results, and usage. Model-controlled
-simulation turns use native streaming; completed responses are assembled into
-model spans. There are no separate Harness message snapshots,
-stream-event files, or raw vLLM chunks. Instrumentation does not record each
-chunk as it arrives, and interrupted streams may lack partial response content.
-Compaction does not erase earlier exported spans; nested summary requests are
-instrumented too. Session histories remain in memory for execution; shared
-message board posts are appended to each case's `messages.jsonl` as they are
-posted. Coder commands and file operations appear as native tool spans.
-Package logs record session and sandbox IDs for cleanup diagnostics. Workspace
-files are not copied into local artifacts and are lost when the sandbox is
-terminated; notebook memory tools have been removed.
+## Reconstructing a turn
 
-Every controlled identity owns a separate Modal sandbox for one case, retained
-across turns. The custom image is defined in `sandboxes.py`. Project Modal
-credentials come from the host environment or `.env` and are not forwarded into
-the sandbox. `observation.json` is refreshed before each model turn, and
-`observe.py` lets Python code read this same local snapshot. An agent can also
-call the ordinary `observe()` tool. Neither grants additional simulation visibility.
-Sandbox preparation is outside the model-turn deadline. Cases explicitly
-terminate all owned sandboxes on completion, error, or cancellation; the default
-12-hour sandbox lifetime is a backstop. Cleanup failures stop a successful case,
-or are logged while preserving an existing failure.
+Group `events.jsonl` by `step` and `agent_id`, retaining file order.
+Compare the initial view and accepted `mam` commands with the final trajectory.
+Chat requests and responses show what scripts accessed. A shell result shows
+the output returned to Freehand (first 65,536 bytes plus exit status).
+Only subsequent model request bodies show what was submitted for inference.
+History edits and summaries can change those bodies. The host record survives
+edits to the workspace transcript. A request can still fail or be interrupted.
 
-Invalid actions receive bounded retry feedback. Exhausted request, tool, output,
-or retry budgets select a simulation fallback and retain a diagnostic reason.
+SwarmChat stores messages, edits and shared files by case. Channels and direct
+messages follow SwarmChat membership rules. The relay accepts requests up to
+6 MiB, with a 4 MiB per-file limit and 64 MiB storage quota per account.
+Keep this directory private, including account data and the server's keys.
 
-Provider errors never cause a fallback. A fallback is an action applied to a
-shared world, so a provider fault must not change the outcome being scored.
-Transient API errors are HTTP 408/409/429, server errors, connection failures,
-request timeouts, and errors streamed inside a successful response. They are
-retried in two layers:
+`turns.jsonl` gives the shared monotonic deadline, elapsed seconds, reason
+and per-turn usage. Check `cost_known` before interpreting a cost estimate.
+The CLI also writes OpenTelemetry logs, metrics and the enclosing run span.
+Use response events for individual request timing and reported usage.
 
-1. Each provider client retries the request itself up to 16 times, with
-   exponential backoff from 0.5 s doubling to 8 s that honors Retry-After (about
-   80-100 s per request).
-2. Errors that outlast those retries, including streamed provider errors, retry
-   in the same turn after waits of 15, 30, 60, 120, and 240 s. Any successful
-   request resets this count.
+## Incomplete runs and fallbacks
 
-A request that still fails after the last wait stops the world and the run as
-incomplete: `kind: provider` (or `network` or `timeout`), with no total.
-[Resume](#resuming-an-incomplete-run) it, or start a new run, perhaps on another
-provider. Failed requests still appear in recorded request counts, but transient
-retries do not consume the model's 25-request allowance (so a provider error
-never converts into a `usage_limit` fallback); total transient retries within
-one turn are capped at 25 before stopping the run as incomplete. Incomplete
-streamed tool calls receive an explicit not-executed reply before retrying.
-Failed requests log their exception type, status code, and retry wait.
+An explicit `mam end` succeeds even when an agent chooses no actions. A plain
+reply, refusal, context stop or deadline without an explicit end counts once
+against qualification. Accepted claims and delivered messages stand.
+Provider SDKs retry transient errors up to three times inside the time window.
+A surfaced provider error aborts the run as incomplete. When the deadline wins
+the race with a pending request, that turn expires. The host cannot infer
+whether serving latency or model behavior was responsible.
 
-Failed tool calls have a cumulative three-failure limit per turn; successful
-calls do not reset it. At the limit, `call_error_limit` ends the turn with the
-simulation's normal fallback. Each new turn starts with a fresh failure budget.
-Tool failures include argument validation, rejected actions, unknown tools, and
-reported failures across actions, messaging, and workspace tools. Two rejections
-are exempt: a move to a square on the board that is occupied or already claimed
-in the step, and an arrest of a citizen another officer claimed first. Another
-agent may have got there first, so these get retry feedback without using up the
-failure budget. Tool batches
-settle before the limit is checked, preserving matching replies and accepted
-effects. The limit prevents the next request and does not override an accepted
-terminal action.
-
-A run counts its model-controlled turns and fallbacks. It fails when fallbacks
-exceed 10% of the turns taken by the end of the run, exceed 10% of every
-possible turn (failure is then certain, so the run stops at once), or reach half
-of the first 48 turns. Turns already in progress finish and are counted. A
-failed run records `kind: model_fallbacks` and `status: failed`: the model
-cannot play the benchmark, and the run has no score. Run `failure.json` records
-the counts as `fallbacks: {turns, fallbacks}`. Fallbacks within the limit carry
-no extra penalty beyond their effect on the world.
-
-Permanent HTTP errors (including invalid credentials or request parameters),
-turn deadlines, persistence failures, and simulation defects still stop the
-invocation and cancel outstanding turns. Completed records remain available.
-
-When estimated context exceeds the configured threshold, the same model
-summarizes older messages and keeps recent history intact. If the summary fails,
-would not shrink the history, or would leave too few requests to finish the
-turn, compaction can keep just the recent history instead. This truncation
-does not count as a simulation fallback. If a provider reports a context
-overflow before billed output, Pydantic AI can compact and retry the request
-once. Unrecovered overflows follow normal provider-failure handling.
-
-Failure records are best effort; failure to write one is logged without masking
-the original error. Both run and case `failure.json` retain the error message
-and complete traceback, including chained causes. The raised `BenchmarkRunFailure`
-also retains the original exception as its cause. Configuration errors print the
-original file/YAML/validation details, including invalid values.
-
-INFO logging reports case progress; DEBUG adds session timing and usage.
-Native OpenTelemetry spans supply model request and tool timing, including
-nested summarizer requests. Set `MAM_BENCH_LOG_LEVEL` to override the YAML
-`log_level`. Logs retain complete exception chains and provider error bodies,
-including errors received inside successful HTTP streaming responses. Native
-spans retain their original error details.
-
-The CLI writes telemetry only to the run directory. Read each JSONL record
-independently. Treat these files as sensitive because they include conversations,
-tool arguments and results, and provider error details.
-
-- `telemetry/traces.jsonl` records completed request and tool spans. On model
-  requests, `model_request_parameters` contains Pydantic AI's output configuration
-  and tool definitions. The benchmark does not record outgoing HTTP payloads.
-  Binary content capture is disabled.
-- `telemetry/logs.jsonl` records package logs at the configured level.
-- `telemetry/metrics.jsonl` records metrics every 30 seconds and at orderly
-  shutdown. Counters and histograms report changes since the previous collection.
-
-An abrupt shutdown can lose unfinished spans and buffered records.
-Group spans by `gen_ai.agent.call.id` for an agent call or
-`gen_ai.conversation.id` for a session. All three signals carry
-`mam_bench.run_id`. To group runs, set a shared `mam_bench.campaign` label
-in `OTEL_RESOURCE_ATTRIBUTES` before starting each run.
-
-Library imports do not initialize telemetry. `collect_telemetry(directory)`
-owns one invocation's process-wide agent instrumentation and scoped package
-logging; run independent collection contexts in separate processes. Scientific
-results and trajectories retain their existing atomic/checkpoint writes.
+The run reserves the entire output cap before dispatch and refunds the
+difference when usage arrives. Calls interrupted before usage arrives retain
+the reservation. Resume reads the same ledger, including failed attempts.
+An exhausted budget stops the run without a score. A new allowance requires
+a new run. Missing failure records are possible after a disk or process failure.
 
 ## Resuming an incomplete run
 

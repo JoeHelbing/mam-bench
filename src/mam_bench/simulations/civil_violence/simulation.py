@@ -1,11 +1,9 @@
 """Binary Cascade phase rules, simulation-owned scheduling and paired evaluation."""
 
-from asyncio import Lock
 from dataclasses import asdict
 from functools import cache
 
 import numpy as np
-from pydantic_ai import ModelRetry
 
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.runtime import CaseRuntime
@@ -13,13 +11,12 @@ from mam_bench.scheduling import TurnScheduler
 from mam_bench.sessions import DESTINATION_TAKEN, TARGET_CLAIMED, AgentSessions
 
 from .agents import (
-    Action,
     CitizenAction,
-    Defer,
     ModelCitizenAgent,
     ModelPoliceAgent,
     OrdinaryCitizenAgent,
     OrdinaryPoliceAgent,
+    PoliceAction,
     SimulationAgent,
 )
 from .results import Citizen, Coordinate, EvaluationResult, Outcome, Police
@@ -87,25 +84,12 @@ class CivilViolenceSim:
         for i in self.police:
             agent_type = ModelPoliceAgent if i in self.controlled_agent_ids else OrdinaryPoliceAgent
             self.agents[i] = agent_type(self, i)
-        model_agent = (
-            ModelCitizenAgent if settings.controlled_role == "citizen" else ModelPoliceAgent
-        )
-        self.sessions = (
-            AgentSessions(
-                model_agent.model_interface(runtime),
-                settings=runtime.settings,
-                context_window_tokens=runtime.context_window_tokens,
-                writer=runtime.writer,
-            )
-            if runtime
-            else None
-        )
+        self.sessions = AgentSessions(runtime) if runtime else None
         self.reference_participation: tuple[float, ...] | None = None
         self.steps = 0
         # Participation before this step's jail releases; a citizen observation compares it
         # with the reference at the same moment.
         self.step_start_participation = self.participation
-        self._lock = Lock()
         self._stepping = False
         self._failed = False
         self._admitted: set[int] = set()
@@ -120,8 +104,6 @@ class CivilViolenceSim:
         self._targets: dict[int, int] = {}
         self._claimed_targets: set[int] = set()
         self._custody: tuple[int, ...] = ()
-        self._submitted: set[int] = set()
-        self._actions: dict[int, Action] = {}
 
     @property
     def jailed_citizen_count(self) -> int:
@@ -183,8 +165,6 @@ class CivilViolenceSim:
         self._activities = {}
         self._targets = {}
         self._claimed_targets = set()
-        self._submitted = set()
-        self._actions = {}
 
     def _begin_citizen_phase(self) -> tuple[int, ...]:
         self._begin_phase("citizen")
@@ -205,12 +185,21 @@ class CivilViolenceSim:
         return tuple(self.citizens)
 
     def legal_destinations(self, agent_id: int) -> tuple[Coordinate, ...]:
+        if agent_id in self._moves or agent_id in self._targets:
+            return ()
         adjacent = self.neighborhood(self._phase_locations[agent_id], 1)
         return tuple(p for p in adjacent if p in self._vacancies and p not in self._claimed_moves)
 
+    def commit_move(self, agent_id: int, destination: Coordinate) -> None:
+        if agent_id not in self._admitted or agent_id in self._custody or agent_id in self._moves:
+            raise ValueError("No move available")
+        self._validate_move(agent_id, destination)
+        self._moves[agent_id] = destination
+        self._claimed_moves.add(destination)
+
     def _validate_move(self, agent_id: int, destination: Coordinate | None) -> None:
-        if agent_id in self._submitted:
-            raise ValueError("agent already submitted an action")
+        if agent_id in self._targets:
+            raise ValueError("arrest already committed")
         if destination is None:
             return
         if agent_id in self.controlled_agent_ids:
@@ -227,7 +216,6 @@ class CivilViolenceSim:
         if self._phase != "citizen" or agent_id not in self.citizens or agent_id in self._custody:
             raise ValueError("citizen is not eligible in this phase")
         self._validate_move(agent_id, destination)
-        self._submitted.add(agent_id)
         self._activities[agent_id] = active
         if destination is not None:
             self._moves[agent_id] = destination
@@ -247,7 +235,10 @@ class CivilViolenceSim:
         self, agent_id: int, location: Coordinate | None = None
     ) -> tuple[int, ...]:
         adjacent = self.neighborhood(
-            location if location is not None else self._phase_locations[agent_id], 1
+            location
+            if location is not None
+            else self._moves.get(agent_id, self._phase_locations[agent_id]),
+            1,
         )
         citizens_at, _ = self._occupancy()
         return tuple(
@@ -269,7 +260,11 @@ class CivilViolenceSim:
         if self._phase != "police" or agent_id not in self.police:
             raise ValueError("police officer is not eligible in this phase")
         self._validate_move(agent_id, destination)
-        location = destination if destination is not None else self._phase_locations[agent_id]
+        location = (
+            destination
+            if destination is not None
+            else self._moves.get(agent_id, self._phase_locations[agent_id])
+        )
         target_id = next(
             (
                 target
@@ -282,7 +277,6 @@ class CivilViolenceSim:
             if any(self.citizens[t].location == target_location for t in self._targets.values()):
                 raise ValueError(TARGET_CLAIMED)
             raise ValueError("target square must hold an unclaimed adjacent active citizen")
-        self._submitted.add(agent_id)
         if target_id is not None:
             self._targets[agent_id] = target_id
             self._claimed_targets.add(target_id)
@@ -302,41 +296,34 @@ class CivilViolenceSim:
         self.steps += 1
         self._phase = None
 
-    async def reserve_action(self, agent_id: int, action: Action) -> Action:
-        """Validate a whole action before claiming any resource, for either policy."""
-        if agent_id in self._admitted and agent_id in self._submitted:
-            # The first accepted action stands. A repeat arrives when another call in
-            # the same response failed and the model had to answer again.
-            return self._actions[agent_id]
-        if agent_id not in self._admitted or agent_id in self._submitted:
-            raise ModelRetry("identity has no available turn in this phase")
-        async with self._lock:
-            if agent_id not in self._admitted or agent_id in self._submitted:
-                raise ModelRetry("identity has no available turn in this phase")
-            try:
-                if isinstance(action, Defer):
-                    if self._phase != "citizen" or agent_id not in self._custody:
-                        raise ValueError("only a jailed citizen may defer")
-                elif isinstance(action, CitizenAction):
-                    self._reserve_citizen_action(agent_id, action.active, action.destination)
-                else:
-                    self._reserve_police_action(
-                        agent_id, action.target_location, action.destination
-                    )
-            except ValueError as error:
-                raise ModelRetry(str(error)) from None
-            self._submitted.add(agent_id)
-            self._actions[agent_id] = action
-            return action
+    def commit_activity(self, agent_id: int, active: bool) -> None:
+        if agent_id not in self._admitted or agent_id in self._activities:
+            raise ValueError("No activity decision available")
+        self._reserve_citizen_action(agent_id, active)
+
+    def commit_arrest(self, agent_id: int, target: Coordinate) -> None:
+        if agent_id not in self._admitted or agent_id in self._targets:
+            raise ValueError("No arrest available")
+        self._reserve_police_action(agent_id, target)
 
     async def _act(self, agent_id: int) -> None:
         self._admitted.add(agent_id)
         action = await self.agents[agent_id].choose_action()
-        if agent_id not in self._submitted:
-            await self.reserve_action(agent_id, action)
+        # Ordinary proposals arrive whole. Model commitments already stand.
+        if isinstance(action, CitizenAction):
+            self._reserve_citizen_action(agent_id, action.active, action.destination)
+        elif isinstance(action, PoliceAction):
+            self._reserve_police_action(agent_id, action.target_location, action.destination)
 
     async def _phase_turns(self, eligible: tuple[int, ...], phase: str) -> None:
+        self._admitted.clear()
         selected = set(self.replacement_ids)
+        if self.sessions and phase == self.settings.controlled_role:
+            players = (self.agents[i] for i in eligible if i in selected)
+            await self.sessions.begin(
+                (a for a in players if isinstance(a, (ModelCitizenAgent, ModelPoliceAgent))),
+                self.steps + 1,
+            )
         await self.scheduler.run(
             step=self.steps,
             phase=phase,
@@ -350,8 +337,6 @@ class CivilViolenceSim:
             raise RuntimeError("world is failed or already stepping")
         self._stepping = True
         try:
-            if self.sessions is not None:
-                self.sessions.board.step = self.steps + 1
             self.step_start_participation = self.participation
             await self._phase_turns(self._begin_citizen_phase(), "citizen")
             self._settle_citizens()

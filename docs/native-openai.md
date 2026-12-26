@@ -43,8 +43,8 @@ format. Use `reasoning_effort` to choose the model's thinking mode,
 `max_completion_tokens` and `summary_completion_tokens` for explicit generation
 limits, and `timeout_seconds` for the turn deadline.
 Choose limits appropriate for the selected model and intended evaluation.
-The example leaves these overrides unset. Omitted output settings use native provider
-defaults. PydanticAI supplies model context metadata; unknown context stops setup.
+The example leaves these overrides unset. Output defaults to at most 16,384 tokens per call.
+The host looks up context in genai-prices. Unknown context stops setup.
 
 To replace the shipped cases, add `--suite path/to/suite.yaml`. See the
 [custom suite guide](custom-test-suite.md), [scoring rules](rules-and-scoring.md),

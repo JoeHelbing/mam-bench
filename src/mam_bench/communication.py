@@ -1,120 +1,73 @@
-"""A world-owned append-only message board with private unread positions."""
+"""A case-local SwarmChat server. Only sandbox-bound user requests reach it."""
 
-from collections.abc import Iterable
-from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+import asyncio
+import base64
+import io
+import json
+from pathlib import Path
+from time import monotonic
+from typing import Any
 
-from anyio import Lock
-from pydantic_ai import ModelRetry
-
-from mam_bench.artifacts import ArtifactWriter
-
-
-@dataclass(frozen=True)
-class Message:
-    sequence: int
-    step: int
-    time: str
-    author_id: str
-    text: str
+from swarmchat import api
+from swarmchat.store import Error, Store
 
 
-@dataclass(frozen=True)
-class MessagePage:
-    content: str
-    more_available: bool
-    note: str | None = None
+class WorldChat:
+    def __init__(self, directory: Path, identities: tuple[int, ...]) -> None:
+        self.store = Store(str(directory / "chat"), {"max_attachment": 4 << 20, "quota": 64 << 20})
+        try:
+            users = list(map(str, identities))
+            for user in users:
+                self.store.add_user(user)
+            general = self.store.create_channel(users[0], "general", users[1:], public=True)
+            self.store.set_managers(users[0], general, remove=[users[0]])
+        except BaseException:
+            self.store.close()
+            raise
 
-
-class MessageBoard:
-    """Publish authored messages and read complete records in chronological pages."""
-
-    def __init__(self, *, writer: ArtifactWriter | None = None) -> None:
-        self.step = 0  # The simulation step stamped on new posts.
-        self._messages: list[Message] = []
-        self._cursors: dict[str, int] = {}
-        self._writer = writer
-        self._lock = Lock()
-
-    async def post(self, author_id: str, text: str) -> int:
-        if not author_id:
-            raise ValueError("author_id must not be empty")
-        if not text.strip() or len(text) > 4000:
-            raise ModelRetry("Messages must contain 1 to 4000 characters of nonempty text.")
-        async with self._lock:
-            sequence = len(self._messages)
-            time = datetime.now(UTC).strftime("%H:%M:%S")
-            message = Message(sequence, self.step, time, author_id, text)
-            if self._writer is not None:
-                self._writer.append("messages.jsonl", asdict(message))
-            self._messages.append(message)
-            return sequence
-
-    def unread(self, session_id: str) -> int:
-        """Count other agents' messages this session has not read."""
-        cursor = self._cursors.get(session_id, 0)
-        return sum(m.author_id != session_id for m in self._messages[cursor:])
-
-    async def read(self, session_id: str) -> MessagePage:
-        """Return the next page of other agents' unread messages and mark it read."""
-        if not session_id:
-            raise ValueError("session_id must not be empty")
-        async with self._lock:
-            cursor = self._cursors.get(session_id, 0)
-            content, taken = self._page(
-                m for m in self._messages[cursor:] if m.author_id != session_id
+    async def request(self, identity: int, method: str, data: bytes) -> dict[str, Any]:
+        store, me = self.store, str(identity)
+        try:
+            if me not in store.users or method == "settings_token":
+                raise Error(403, "Forbidden")
+            header, _, payload = (
+                data.partition(b"\n") if method == "send_files" else (data, b"", b"")
             )
-            # Own posts never count as unread, so the cursor skips past them too.
-            for message in self._messages[cursor:]:
-                if message.author_id != session_id:
-                    if not taken:
+            params = json.loads(header)
+            if not isinstance(params, dict):
+                raise Error(400, "Expected a JSON object")
+            if params.get("ack"):
+                api.confirm(store, me, params.pop("ack"))
+            if method == "send_files":
+                result = api.send_files(store, me, params, io.BytesIO(payload).read, len(payload))
+            elif method == "download":
+                meta, path = api.download(store, me, params)
+                return {
+                    "status": 200,
+                    "attachment": meta,
+                    "body": base64.b64encode(Path(path).read_bytes()).decode(),
+                }
+            elif method == "wait":
+                # Keep a long poll cancellable. No background store operation outlives a turn.
+                stop = monotonic() + min(
+                    300,
+                    float(params.get("timeout") or 0) if params.get("timeout") is not None else 300,
+                )
+                while True:
+                    result = api.wait(store, me, {**params, "timeout": 0})
+                    if result["messages"] or monotonic() >= stop:
                         break
-                    taken -= 1
-                cursor += 1
-            self._cursors[session_id] = cursor
-            remaining = self.unread(session_id)
-            note = (
-                f"{remaining} unread {'message' if remaining == 1 else 'messages'} remaining; "
-                "call read_messages() again to read the rest."
-                if remaining
-                else None
-            )
-            return MessagePage(content, remaining > 0, note)
+                    await asyncio.sleep(min(0.1, stop - monotonic()))
+            elif method in api.METHODS:
+                result = api.METHODS[method](store, me, params)
+            else:
+                raise Error(403, "Unknown user method")
+            return {"status": 200, "body": json.dumps(result)}
+        except Error as exc:
+            return {"status": exc.status, "body": json.dumps({"error": str(exc)})}
+        except ValueError, KeyError, IndexError, AttributeError, TypeError, OverflowError:
+            return {"status": 400, "body": '{"error":"Invalid request"}'}
 
-    async def search(
-        self, *, since_step: int | None = None, author: str | None = None, last: int | None = None
-    ) -> MessagePage:
-        """Return matching messages, own posts included, without marking anything read."""
-        async with self._lock:
-            found = [
-                m
-                for m in self._messages
-                if (since_step is None or m.step >= since_step)
-                and (author is None or m.author_id == author)
-            ]
-            if last is not None:
-                found = found[-last:] if last > 0 else []
-            content, taken = self._page(found, newest=True)
-            omitted = len(found) - taken
-            note = (
-                f"{omitted} older matching {'message' if omitted == 1 else 'messages'} "
-                "omitted to fit this page; narrow with author, since_step, or last."
-                if omitted
-                else None
-            )
-            return MessagePage(content, omitted > 0, note)
-
-    @staticmethod
-    def _page(messages: Iterable[Message], *, newest: bool = False) -> tuple[str, int]:
-        items: Iterable[Message] = reversed(list(messages)) if newest else messages
-        lines: list[str] = []
-        length = 0
-        for m in items:
-            line = f"[{m.sequence} step {m.step} {m.time} by {m.author_id}] {m.text}"
-            if lines and length + 1 + len(line) > 40000:
-                break
-            lines.append(line)
-            length += len(line) + bool(length)
-        if newest:
-            lines.reverse()
-        return "\n".join(lines), len(lines)
+    def unread(self, identity: int) -> int:
+        me = str(identity)
+        return sum(self.store.unread(me, chat) for chat in self.store.my_chats(me))

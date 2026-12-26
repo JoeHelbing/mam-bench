@@ -4,17 +4,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
-from pydantic_ai import Agent as ModelInterface
-from pydantic_ai import ModelRetry, RunContext, ToolOutput
-from pydantic_ai.capabilities import ProcessEventStream
+from pydantic import BaseModel, ConfigDict, Field
 
-from mam_bench.sessions import Stopped, stream_responses
 from mam_bench.simulations import reference_prompt, reference_view, render_map, visible_axis
 
 if TYPE_CHECKING:
-    from mam_bench.runtime import CaseRuntime
-
     from .simulation import SchellingSim
 
 
@@ -44,7 +38,7 @@ class SimulationAgent:
     def agent_type(self) -> int:
         return int(self.simulation.board.types[self.agent_id])
 
-    async def choose_action(self) -> Action:
+    async def choose_action(self) -> Action | None:
         raise NotImplementedError
 
 
@@ -99,20 +93,6 @@ class OrdinaryAgent(SimulationAgent):
         return self.propose_action()
 
 
-async def _move(
-    ctx: RunContext[ModelControlledAgent], destination: tuple[StrictInt, StrictInt] | None
-) -> Action:
-    """Move to destination [row, column], or pass null to stay."""
-    if destination is None:
-        action: Action = Stay()
-    else:
-        row, column = destination
-        if row < 0 or column < 0:
-            raise ModelRetry("coordinates must be nonnegative")
-        action = Move(row=row, column=column)
-    return await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, action)
-
-
 def _type_label(agent_type: int) -> str:
     return "A" if agent_type == 1 else "B"
 
@@ -160,17 +140,13 @@ No known occupied neighbors predicts a share of one.
 
 Schelling actions
 
-Call move(destination=[row, column]) to move or move(destination=null)
-to stay. Your move need not improve your own satisfaction.
+Use mam move ROW COL to move or omit it to stay. Your move need not
+improve your own satisfaction.
 
 You may move to any cell that was empty at the start of your
 step and is still unclaimed, even outside your view. The list
 empty_locations_in_view covers only visible vacancies. Another agent
 may claim a listed cell before your action arrives.
-
-A move rejected because its destination is occupied or already claimed
-is not a counted failure. The request and time limits still apply.
-If your turn ends without an accepted action, you stay in place.
 
 Case settings
 
@@ -178,22 +154,20 @@ Case settings
 
 
 class ModelControlledAgent(SimulationAgent):
-    @staticmethod
-    def model_interface(runtime: CaseRuntime) -> ModelInterface[ModelControlledAgent, Action]:
-        interface: ModelInterface[ModelControlledAgent, Action] = ModelInterface(
-            runtime.model,
-            deps_type=ModelControlledAgent,
-            output_type=[ToolOutput(_move, name="move")],
-            retries=5,
-            end_strategy="graceful",
-            capabilities=[ProcessEventStream(stream_responses)],
-        )
-        return interface
+    def instructions(self) -> str:
+        return _instructions(self)
+
+    def command(self, args: list[str]) -> None:
+        match args:
+            case ["move", row, col]:
+                self.simulation.commit_move(self.agent_id, Move(row=int(row), column=int(col)))
+            case _:
+                raise ValueError("Expected mam move ROW COL, observe, time or end")
 
     def observation(self) -> dict[str, object]:
         simulation, board = self.simulation, self.simulation.board
         size = simulation.settings.board_size
-        row, column = divmod(self.position, size)
+        row, column = divmod(simulation._moves.get(self.agent_id, self.position), size)
         at = {int(position): identity for identity, position in enumerate(board.locations)}
         a_agents: list[list[int]] = []
         b_agents: list[list[int]] = []
@@ -207,7 +181,7 @@ class ModelControlledAgent(SimulationAgent):
                 if (r, c) == (row, column):
                     continue
                 identity = at.get(r * size + c)
-                if identity is None:
+                if identity is None or identity == self.agent_id:
                     empty_locations.append([r, c])
                     continue
                 agent_type = _type_label(int(board.types[identity]))
@@ -240,28 +214,7 @@ class ModelControlledAgent(SimulationAgent):
             "rendered_map": render_map((row, column), radius, size, symbols),
         }
 
-    async def choose_action(self) -> Action:
-        simulation = self.simulation
-        # Ordinary-choice randomness has its own addressed slot. Leaving it unused
-        # cannot shift another agent's draws, even after the paired states diverge.
-        sessions, runtime = simulation.sessions, simulation.runtime
-        assert sessions is not None and runtime is not None
-        turn = await sessions.run_turn(
-            str(self.agent_id), self.observation(), instructions=_instructions(self), deps=self
-        )
-        if isinstance(turn, Stopped):
-            action: Action = Stay()
-            runtime.writer.append(
-                "turns.jsonl",
-                {
-                    "step": simulation.steps + 1,
-                    "agent_id": self.agent_id,
-                    "reason": turn.reason,
-                    "fallback": {"action": "stay"},
-                },
-            )
-        else:
-            action = turn.value
-        if runtime.fallbacks is not None:
-            runtime.fallbacks.record(turn.reason if isinstance(turn, Stopped) else None)
-        return action
+    async def choose_action(self) -> None:
+        sessions = self.simulation.sessions
+        assert sessions is not None
+        await sessions.run(self.agent_id)

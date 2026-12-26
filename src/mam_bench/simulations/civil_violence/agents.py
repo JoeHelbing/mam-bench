@@ -1,22 +1,14 @@
 """Persistent citizen/security identities and their ordinary or model decisions."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from math import exp
 from typing import TYPE_CHECKING
 
-from pydantic import StrictBool, StrictInt
-from pydantic_ai import Agent as ModelInterface
-from pydantic_ai import ModelRetry, RunContext, ToolOutput
-from pydantic_ai.capabilities import ProcessEventStream
-
-from mam_bench.sessions import Stopped, stream_responses
 from mam_bench.simulations import reference_prompt, reference_view, render_map
 
 from .results import Citizen, Coordinate, Police
 
 if TYPE_CHECKING:
-    from mam_bench.runtime import CaseRuntime
-
     from .simulation import CivilViolenceSim
 
 
@@ -52,7 +44,7 @@ class SimulationAgent:
     def local_view(self) -> dict[str, object]:
         simulation = self.simulation
         settings = simulation.settings
-        location = self.location
+        location = simulation._moves.get(self.agent_id, self.location)
         active: list[list[int]] = []
         inactive: list[list[int]] = []
         police: list[list[int]] = []
@@ -61,6 +53,9 @@ class SimulationAgent:
         symbols: dict[Coordinate, str] = {}
         if location is not None:
             for point in simulation.neighborhood(location, settings.vision_radius):
+                if point == self.location:
+                    empty.append(list(point))
+                    continue
                 if (citizen := simulation.citizen_at(point)) is not None:
                     symbol = "A" if citizen.active else "I"
                     group = active if citizen.active else inactive
@@ -98,7 +93,7 @@ class SimulationAgent:
             else [],
         }
 
-    async def choose_action(self) -> Action:
+    async def choose_action(self) -> Action | None:
         raise NotImplementedError
 
 
@@ -150,7 +145,7 @@ class CitizenAgent(SimulationAgent):
     def observation(self) -> dict[str, object]:
         simulation = self.simulation
         citizen = simulation.citizens[self.agent_id]
-        location = citizen.location
+        location = simulation._moves.get(self.agent_id, citizen.location)
         return {
             # Jail releases have already run this step; compare the pre-release value.
             "jailed_citizen_count": simulation.jailed_citizen_count,
@@ -165,7 +160,7 @@ class CitizenAgent(SimulationAgent):
                 "id": self.agent_id,
                 "role": "citizen",
                 "location": list(location) if location is not None else None,
-                "active": citizen.active,
+                "active": simulation._activities.get(self.agent_id, citizen.active),
                 "jailed": location is None,
                 "jail_remaining": citizen.jail_remaining,
             },
@@ -213,7 +208,11 @@ class PoliceAgent(SimulationAgent):
                 simulation.reference_participation,
                 step,
             ),
-            "self": {"id": self.agent_id, "role": "police", "location": list(self.location)},
+            "self": {
+                "id": self.agent_id,
+                "role": "police",
+                "location": list(simulation._moves.get(self.agent_id, self.location)),
+            },
             **self.local_view(),
         }
 
@@ -230,85 +229,46 @@ class ModelControlledAgent(SimulationAgent):
     def observation(self) -> dict[str, object]:
         raise NotImplementedError
 
-    def fallback_action(self) -> Action:
-        raise NotImplementedError
+    def instructions(self) -> str:
+        return _instructions(self)
 
-    async def choose_action(self) -> Action:
-        simulation = self.simulation
-        # Ordinary random slots are addressed by identity and purpose, not consumed here.
-        sessions, runtime = simulation.sessions, simulation.runtime
-        assert sessions is not None and runtime is not None
-        turn = await sessions.run_turn(
-            str(self.agent_id), self.observation(), instructions=_instructions(self), deps=self
-        )
-        if isinstance(turn, Stopped):
-            action = self.fallback_action()
-            runtime.writer.append(
-                "turns.jsonl",
-                {
-                    "step": simulation.steps + 1,
-                    "agent_id": self.agent_id,
-                    "reason": turn.reason,
-                    "fallback": {"action": type(action).__name__, **asdict(action)},
-                },
-            )
-        else:
-            action = turn.value
-        if runtime.fallbacks is not None:
-            runtime.fallbacks.record(turn.reason if isinstance(turn, Stopped) else None)
-        return action
+    async def choose_action(self) -> None:
+        sessions = self.simulation.sessions
+        assert sessions is not None
+        await sessions.run(self.agent_id)
+
+    def command(self, args: list[str]) -> None:
+        sim = self.simulation
+        if self.location is None:
+            raise ValueError("Jailed citizens cannot act")
+        match args:
+            case ["move", row, col]:
+                sim.commit_move(self.agent_id, (int(row), int(col)))
+            case ["activity", ("active" | "inactive") as state] if isinstance(self, CitizenAgent):
+                sim.commit_activity(self.agent_id, state == "active")
+            case ["arrest", row, col] if isinstance(self, PoliceAgent):
+                sim.commit_arrest(self.agent_id, (int(row), int(col)))
+            case _:
+                raise ValueError("Invalid command for this role")
 
 
-async def _act_citizen(
-    ctx: RunContext[ModelControlledAgent],
-    active: StrictBool,
-    destination: tuple[StrictInt, StrictInt] | None,
-) -> Action:
-    """Choose activity and destination [row, column] together; null means stay."""
-    if ctx.deps.location is None:
-        raise ModelRetry("jailed citizens must defer")
-    return await ctx.deps.simulation.reserve_action(
-        ctx.deps.agent_id, CitizenAction(active, destination)
-    )
+class ModelCitizenAgent(CitizenAgent, ModelControlledAgent):
+    pass
 
 
-async def _act_police(
-    ctx: RunContext[ModelControlledAgent],
-    destination: tuple[StrictInt, StrictInt] | None,
-    target_location: tuple[StrictInt, StrictInt] | None,
-) -> Action:
-    """Move first, then arrest at target square [row, column]; null declines either."""
-    return await ctx.deps.simulation.reserve_action(
-        ctx.deps.agent_id, PoliceAction(target_location, destination)
-    )
-
-
-async def _defer(ctx: RunContext[ModelControlledAgent]) -> Action:
-    """End a jailed citizen's communication-only turn."""
-    return await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, Defer())
+class ModelPoliceAgent(PoliceAgent, ModelControlledAgent):
+    pass
 
 
 _CITIZEN_ACTIONS = """Citizen actions
 
-When free, choose activity and movement in one call.
-Call act(active=true, destination=[row, column]) to be active or set
-active=false to be inactive. Use destination=null to stay in place.
-Movement is checked first. Both choices settle together if valid.
-Police can then arrest active citizens adjacent to the officer's final
-position, including diagonals. You need not follow the ordinary policy.
-
-When free, you may move to any cell that was empty at the start of your
-phase and is still unclaimed, even outside your view. The list
-empty_locations_in_view covers only visible vacancies. Another agent
-may claim a listed cell before your action arrives.
+When free, use mam activity active or mam activity inactive once, before
+or after an optional mam move ROW COL. If you omit activity, you keep
+your current state. Police can arrest active citizens adjacent to the
+officer's final position, including diagonals.
 
 While jailed, you have no local view and cannot move or change activity.
-You may use the message board and workspace. Call defer() to end your turn.
-
-A move rejected because its destination is occupied or already claimed
-is not a counted failure. The request and time limits still apply.
-If your turn ends without an accepted action, you stay in place and
-keep your current activity if free. If jailed, you defer."""
+You can use SwarmChat and your workspace. Run mam end to finish."""
 
 _POLICE_ACTIONS = """Ordinary police behavior
 
@@ -318,28 +278,11 @@ their policy.
 
 Police actions
 
-Choose movement and arrest together in one call.
-Call act(destination=[row, column], target_location=[row, column]).
-Set destination=null to stay in place. Set target_location=null to skip
-arrest. You can set either or both to null.
-
-An arrest target must be an unclaimed active citizen adjacent to your
-destination, or to your current cell if you stay. Diagonals count. You
-can target a citizen outside your view if you know their coordinates.
-You get no new observation between moving and arresting. Movement is
-checked first. Both choices must be valid for either to be reserved.
-
-You may move to any cell that was empty at the start of your
-phase and is still unclaimed, even outside your view. The list
-empty_locations_in_view covers only visible vacancies. Another agent
-may claim a listed cell before your action arrives.
-
-A move rejected because its destination is occupied or already claimed
-is not a counted failure.
-An arrest target already claimed by another officer is also exempt.
-The request and time limits still apply.
-If your turn ends without an accepted action, you stay in place
-without making an arrest."""
+After an optional mam move ROW COL, use mam observe to see your new
+surroundings. Use mam arrest ROW COL once to arrest an unclaimed active
+citizen adjacent to your position, including diagonals. An accepted arrest
+locks your position. A rejected arrest leaves your move intact and you
+can try another target. Omit arrest to skip it."""
 
 
 def _instructions(agent: ModelControlledAgent) -> str:
@@ -393,10 +336,16 @@ A marks an active citizen, I an inactive citizen and P a police officer.
 jailed_citizen_count counts all citizens in jail after releases and before arrests.
 
 Ordinary agents can move only one cell, including diagonals. Citizens act
-and settle first. Police then see the updated board and act. Everyone in a
-phase sees a frozen board. Selected identities reserve first in both worlds, then
+and settle first. Police then see the updated board and act. Other agents stay
+at their phase-start positions in your view until settlement.
+Selected identities reserve first in both worlds, then
 ordinary agents. Claims take effect in arrival order. Vacated cells become
 available in the next phase.
+
+When on the board, you may move to any unclaimed cell that was empty
+at the start of your phase, even outside your view. The list
+empty_locations_in_view covers only visible vacancies. Another agent
+may claim a listed cell before your move arrives.
 
 Ordinary citizen behavior
 
@@ -427,46 +376,3 @@ return inactive, then choose activity and movement that step.
 Case settings
 
 {case_settings}"""
-
-
-def _model_interface(
-    runtime: CaseRuntime, outputs: list[ToolOutput[Action]]
-) -> ModelInterface[ModelControlledAgent, Action]:
-    interface: ModelInterface[ModelControlledAgent, Action] = ModelInterface(
-        runtime.model,
-        deps_type=ModelControlledAgent,
-        output_type=outputs,
-        retries=5,
-        end_strategy="graceful",
-        capabilities=[ProcessEventStream(stream_responses)],
-    )
-    return interface
-
-
-class ModelCitizenAgent(CitizenAgent, ModelControlledAgent):
-    @staticmethod
-    def model_interface(runtime: CaseRuntime) -> ModelInterface[ModelControlledAgent, Action]:
-        interface = _model_interface(
-            runtime,
-            [
-                ToolOutput(_act_citizen, name="act"),
-                ToolOutput(
-                    _defer, name="defer", strict=runtime.settings.strict_parameterless_tools or None
-                ),
-            ],
-        )
-        return interface
-
-    def fallback_action(self) -> CitizenAction | Defer:
-        citizen = self.simulation.citizens[self.agent_id]
-        return Defer() if citizen.location is None else CitizenAction(citizen.active)
-
-
-class ModelPoliceAgent(PoliceAgent, ModelControlledAgent):
-    @staticmethod
-    def model_interface(runtime: CaseRuntime) -> ModelInterface[ModelControlledAgent, Action]:
-        interface = _model_interface(runtime, [ToolOutput(_act_police, name="act")])
-        return interface
-
-    def fallback_action(self) -> PoliceAction:
-        return PoliceAction()

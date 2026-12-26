@@ -7,7 +7,7 @@
 **Compare language models by how well their agent groups steer multi-agent simulations.**
 
 Each simulation creates 16 separate model controlled agents challenged to understand the simulation's rules,
-cooperatively plan toward a goal, coordinate through a shared message board, and execute
+cooperatively plan toward a goal, coordinate through SwarmChat, and execute
 their strategy. MAM-Bench measures the resulting change in ordinary-agent outcomes
 against a paired, rule-based world. Run the same suite with different models to
 compare their ability to steer a complex system toward a predefined goal.
@@ -98,33 +98,50 @@ total. Case completion, failure, and cancellation trigger explicit cleanup.
 backstop; choose a longer value, up to 86,400, if one case needs more time.
 Sandbox startup is separate from the model-turn timeout.
 
-The shared custom image includes Python 3.14, NumPy 2.5.2, git, ripgrep, and
-util-linux. Coder supplies file tools and a shell, with subagents and repository
-context disabled. Loop detection is off because another agent can post to the
-board after several empty reads. On the last allowed request, Coder asks for a
-terminal action and restricts tool choice to the action tools.
+### Experimental Freehand turns
 
-Coder saves tool results over 64,000 characters to the agent's workspace and
-returns a preview and file path. If writing fails, it truncates the result.
-MAM-Bench disables Coder's automatic clearing of past tool results. Agents
-retain their workspace files between turns and can create notes or scripts.
-The `observe()` tool returns the agent's local observation. Python code can
-use `from observe import observe` to read the same snapshot.
-Each turn refreshes `observation.json`.
+The host runs [Freehand](https://github.com/microsoft/FreeHand) with one tool,
+Bash. Each agent works in its own network-blocked sandbox with Python, NumPy,
+git, ripgrep and [SwarmChat](https://github.com/Pranjal2041/swarmchat).
+Files persist for the case. Each controlled world starts with a fresh chat
+and a visible roster of simulation IDs in `#general`. Agents decide whether
+to read, wait, create channels, send DMs or exchange files. Chat never starts
+a turn. There is no shared filesystem.
 
-Use the actual served model ID so PydanticAI's `VLLMProvider` can select its
-model-family profile. It handles reasoning, tool schemas, and system-message
-formatting. `settings.reasoning_effort` is sent verbatim as the runtime's native effort
+| Command | Effect |
+| --- | --- |
+| `mam observe` | Refresh the local view in `observation.json`. Python can use `from observe import observe`. |
+| `mam move ROW COL` | Claim one vacancy irrevocably. Only the mover sees the new local view until settlement. |
+| `mam activity active` or `mam activity inactive` | A free citizen chooses once, before or after moving. |
+| `mam arrest ROW COL` | An officer claims one adjacent active citizen and commits to the current location. |
+| `mam time` | Read seconds left on the shared clock. |
+| `mam end` | End this agent's turn immediately. Accepted choices stand. |
+
+After all workspaces are ready, the cohort shares `settings.timeout_seconds`
+(default 300). Rejected claims can be retried. There is no per-turn request or
+tool count limit. Plain text without a tool call or an expired deadline counts
+as a fallback. Missing decisions mean stay, unchanged activity, or no arrest.
+Jailed citizens can communicate and end their turns.
+
+The run reserves each request's output cap against `settings.run_output_tokens`
+(default 100 million), including probes and summaries. Reported usage releases
+the unused portion. This guard does not cap input tokens or dollar cost.
+Measure deadlines and serving speed alongside scores. Keep these results
+separate from earlier harnesses until matched comparisons establish comparability.
+
+### Provider settings
+
+Use the actual served model ID. `settings.reasoning_effort` is sent verbatim as the runtime's native effort
 (`none` disables thinking); the provider, not MAM-Bench, decides whether it is valid.
 Omitted sampling and reasoning settings use endpoint defaults, including for
-history summaries. Action and summary output caps default to one quarter of the
+history summaries. For vLLM and OpenRouter, action and summary output caps default to one quarter of the
 discovered serving context, bounded by any reported provider output limit. For
 a 262,144-token context, the default is 65,536 output tokens per request. Override
 these with `settings.max_completion_tokens` and `settings.summary_completion_tokens`
 in the model YAML. MAM-Bench does not add a model-request seed; case seeds still
 control simulation randomness. Put desired request overrides under `settings`.
-`tool_choice: required` retains native fallback when a profile cannot force
-tools; `tool_choice: auto` opts out of forcing while keeping terminal actions.
+Use `tool_choice: required` only when the provider supports forcing Bash.
+The old `strict_parameterless_tools` option has been retired.
 
 For local vLLM builds supporting repeated-pattern detection, add this at the
 top level of the model YAML for future runs:
@@ -140,7 +157,7 @@ This stops consecutive repeated token patterns early; it does not change token
 probabilities. The policy applies to agent and summary requests and is retained
 in the run configuration. Omit it, or use `repetition_detection: null`, for a
 baseline or a server without this vLLM extension. The adapter retains a native
-repetition stop in provider details and uses bounded incomplete-output handling.
+repetition stop in response events.
 These thresholds are an initial policy, not a measured optimum.
 
 For vLLM endpoints that require authentication, set `VLLM_API_KEY` in `.env`
@@ -164,10 +181,10 @@ resumed. Only its unfinished cases run again, in the same directory:
 uv run --no-sync main.py --resume results/default/<run-directory>
 ```
 
-Each CLI run uses Pydantic AI's `Agent.instrument_all()` to capture agent
-conversations, returned reasoning, tool calls and results, model request
-parameters, and usage. OpenTelemetry writes traces, logs, and metrics only to
-`<run-directory>/telemetry/` under `--output`. Treat these files as sensitive.
+Each case writes `events.jsonl` for requests, responses, commands, observations,
+chat operations and visible shell output. The host keeps these records separate
+from the editable transcript. Treat chat data, attachments and telemetry as
+sensitive. See [artifacts and failures](docs/artifacts-and-failures.md).
 
 You can replace the six cases with a YAML suite of your own:
 
@@ -206,15 +223,8 @@ reduce requested limits. Compaction, retained history, sandbox lifetime, and
 timeouts remain benchmark settings. Compaction uses the discovered context and
 the configured trigger fraction (default 70%); token estimates and unknown
 endpoint output defaults cannot guarantee that every request fits.
-Direct library callers supply discovered context separately to `CaseRuntime`
-and `AgentSessions`.
-
-PydanticAI owns model-specific reasoning, tool safeguards, and prompt-cache
-breakpoints. MAM-Bench enables its native OpenRouter instruction, message, and
-tool caching controls; native profiles handle supported hints. Native telemetry
-records reported cache usage; hints never guarantee a hit. The run saves requested
-settings and discovered serving facts separately; unreported endpoint defaults
-remain unknown. See [config.py](src/mam_bench/config.py) and
+Direct library callers supply discovered context to `CaseRuntime`. The run
+records requested settings and discovered serving facts separately. See [config.py](src/mam_bench/config.py) and
 [model_setup.py](src/mam_bench/model_setup.py). If you use mise,
 `mise install` and `mise run setup` prepare the pinned project tools and
 dependencies.

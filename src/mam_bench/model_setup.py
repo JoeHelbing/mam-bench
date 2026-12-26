@@ -3,21 +3,17 @@
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Literal
 from urllib.parse import quote
 
+from genai_prices.data_snapshot import get_snapshot
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic_ai.exceptions import ModelAPIError
-from pydantic_ai.messages import ModelRequest, UserPromptPart
-from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.openai import OpenAIResponsesModel
-from pydantic_ai.settings import ModelSettings
 
 from mam_bench.config import AgentSettings, ModelSelection
 from mam_bench.diagnostics import ExecutionFailure
-from mam_bench.runtime import OpenRouterSettings, VLLMSettings, create_model
+from mam_bench.runtime import Model, OpenRouterSettings, VLLMSettings
 
 logger = logging.getLogger(__name__)
 
@@ -102,16 +98,23 @@ async def _fetch_endpoints(model: str) -> tuple[EndpointResponse, AdvertisedReas
 
 async def probe_request(model: Model, settings: AgentSettings) -> None:
     """Send one real request with the run's settings so a provider refusal stops setup."""
-    request_settings = ModelSettings()
-    if settings.max_completion_tokens is not None:
-        request_settings["max_tokens"] = settings.max_completion_tokens
+    probe = SimpleNamespace(
+        cfg={
+            "model": model.selection.model,
+            "stream": False,
+            "max_output_tokens": settings.max_completion_tokens,
+            "api_base": str(model.client.base_url),
+        },
+        tools=[],
+        meta={"session_id": "preflight"},
+        prompt="Reply with OK.",
+        items=[model.provider.user([{"type": "input_text", "text": "Reply with OK."}])],
+    )
     try:
-        await model.request(
-            [ModelRequest(parts=[UserPromptPart("Reply with OK.")])],
-            request_settings,
-            ModelRequestParameters(),
-        )
-    except ModelAPIError as error:
+        await model.request(model.body(probe))
+    except ExecutionFailure as error:
+        if error.kind != "provider":
+            raise
         raise ExecutionFailure(
             "provider_probe", f"Provider refused the startup request: {error}"
         ) from error
@@ -163,15 +166,16 @@ def _resolve_limits(
 async def resolve_model_setup(selection: ModelSelection) -> ResolvedModelSetup:
     """Discover serving limits and default output caps to a quarter of context."""
     if selection.runtime in ("openai", "anthropic"):
-        model = create_model(selection)
         try:
-            context = model.context_window
-        finally:
-            if isinstance(model, (AnthropicModel, OpenAIResponsesModel)):
-                await model.client.close()
+            _, entry = get_snapshot().find_provider_model(
+                selection.model, provider=None, provider_id=selection.runtime, provider_api_url=None
+            )
+            context = entry.context_window
+        except LookupError:
+            context = None
         if context is None:
             service = "OpenAI" if selection.runtime == "openai" else "Anthropic"
-            raise ValueError(f"Selected {service} model has no PydanticAI context metadata")
+            raise ValueError(f"Selected {service} model has no genai-prices context metadata")
         selection.settings.compaction_tail(context)
         for cap in (
             selection.settings.max_completion_tokens,
@@ -180,13 +184,22 @@ async def resolve_model_setup(selection: ModelSelection) -> ResolvedModelSetup:
             if cap is not None and cap > context:
                 raise ValueError("Completion token limit exceeds the selected model context")
         return ResolvedModelSetup(
-            selection,
+            selection.model_copy(
+                update={
+                    "settings": selection.settings.model_copy(
+                        update={
+                            "max_completion_tokens": selection.settings.max_completion_tokens
+                            or min(context, 16384)
+                        }
+                    )
+                }
+            ),
             context,
             {
-                "source": "pydantic_ai_model_profile",
+                "source": "genai_prices",
                 "model": selection.model,
                 "context_window_tokens": context,
-                "output_limit_policy": "Omitted caps use native provider defaults",
+                "output_limit_policy": "Omitted caps use up to 16384 output tokens",
                 "advertised_reasoning": None,
             },
         )

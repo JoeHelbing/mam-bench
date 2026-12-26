@@ -27,7 +27,7 @@ _Avoid_: citizen, agent session
 **Agent Session**:
 One model-controlled Simulation Agent's private conversation history and memory
 throughout one world run. Sessions remain isolated by identity while sharing
-the applicable Model Interface and Message Board.
+the applicable Model Interface and World Chat.
 _Avoid_: model interface, benchmark run
 
 **Benchmark Simulation**:
@@ -60,8 +60,8 @@ attempt, and so the source commit, that produced it.
 _Avoid_: retry, rerun, new run
 
 **Fallback**:
-A model-controlled turn that ends without a valid action, so the simulation
-applies its fallback action. Provider errors never cause a Fallback: they are
+A model-controlled turn that finishes without `mam end`. Accepted decisions
+stand and the simulation fills missing choices with role defaults. Provider errors never cause a Fallback: they are
 retried, and exhausted retries stop the run as incomplete.
 _Avoid_: error, failure, null action, provider fallback
 
@@ -145,7 +145,7 @@ _Avoid_: model preset, single simulation run
 **Evaluation Artifacts**:
 The saved results and inspectable interaction records of an evaluation,
 including ordinary and model-controlled trajectories, scores, agent model
-messages, tool calls, and shared Message Board communication. Records are
+messages, tool calls, and shared World Chat communication. Records are
 retained as execution progresses, including partial work before failure.
 _Avoid_: Run Evidence, packaged reference fixture
 
@@ -265,23 +265,21 @@ selected identities in a counterfactual reference run, are excluded from
 the edge set.
 _Avoid_: segregation index, satisfaction
 
-**Message Board**:
-The append-only ordered communication surface shared by model-controlled agents in
-one controlled world. It holds only agent posts: unverified free text stamped with
-step and time. Each agent has an independent unread position, which skips its own
-posts, and can search the whole board without moving that position.
-_Avoid_: Public Document, shared notebook, controller
+**World Chat**:
+The SwarmChat instance shared by model-controlled agents in one controlled
+world. It includes channels, direct messages, threads and attachments.
+Each agent decides what to read and how to communicate.
 
 **Private Workspace**:
 One model-controlled agent's private Modal sandbox within one world. Its files
 persist across that agent's turns, isolated from other agents. Each test case
 creates fresh workspaces and closes them when the case ends.
-_Avoid_: Private Notebook, Message Board, shared memory, transcript
+_Avoid_: Private Notebook, World Chat, shared memory, transcript
 
 **Agent Turn**:
 One model-controlled agent's opportunity to act in its simulation's current
-step or role phase. It receives a frozen observation, can communicate and use
-its Private Workspace, and ends with a legal role-specific action or fallback.
+step or role phase. It can act, observe privately from a reserved position,
+communicate and use its Private Workspace until `mam end` or a fallback.
 _Avoid_: wave, request, round
 
 **Paired Random Slot**:
@@ -290,11 +288,9 @@ role phase. Corresponding slots match across paired worlds; an unused slot does
 not shift other slots when policies, custody, or termination differ.
 _Avoid_: shared mutable random stream, model sampling seed
 
-**Turn Tool Allowance**:
-The maximum number of successful function-tool calls available to one
-model-controlled agent during an Agent Turn. Failed calls are handled through
-model retries; an accepted terminal action ends the turn.
-_Avoid_: attempt count, token budget, request count
+**Turn Deadline**:
+The shared wall-clock limit for the controlled cohort, measured after all
+workspaces are ready. The default is five minutes.
 
 **Execution Failure**:
 A provider, network, timeout, memory, compaction, persistence, or simulation

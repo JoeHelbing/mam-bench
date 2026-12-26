@@ -1,14 +1,16 @@
-"""Save native agent telemetry to the run directory."""
+"""Save benchmark telemetry to the run directory."""
 
 import logging
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 # This official companion package currently does not ship a py.typed marker.
 from opentelemetry.instrumentation.logging.handler import (
     LoggingHandler,
 )
+from opentelemetry.metrics import Meter
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import (
     BatchLogRecordProcessor,
@@ -27,15 +29,15 @@ from opentelemetry.sdk.trace.export import (
     ConsoleSpanExporter,
 )
 from opentelemetry.trace import Tracer
-from pydantic_ai import Agent
-from pydantic_ai.models.instrumented import InstrumentationSettings
+
+current_meter: ContextVar[Meter | None] = ContextVar("meter", default=None)
 
 
 @contextmanager
 def collect_telemetry(directory: Path) -> Generator[Tracer]:
     """Save traces, logs and metrics for one benchmark invocation.
 
-    This owns process-wide Agent instrumentation for the invocation. Use one
+    This owns benchmark logging for the invocation. Use one
     collection context per process; independent benchmark invocations use
     separate processes. Library imports never initialize providers or export.
     """
@@ -82,17 +84,8 @@ def collect_telemetry(directory: Path) -> Generator[Tracer]:
             resource=resource, metric_readers=[metric_reader], shutdown_on_exit=False
         )
         stack.callback(meter_provider.shutdown, timeout_millis=3000)
-        Agent.instrument_all(
-            InstrumentationSettings(
-                tracer_provider=trace_provider,
-                meter_provider=meter_provider,
-                include_content=True,
-                include_binary_content=False,
-                include_model_request_parameters=True,
-                use_aggregated_usage_attribute_names=True,
-            )
-        )
-        stack.callback(Agent.instrument_all, False)
+        token = current_meter.set(meter_provider.get_meter("mam_bench"))
+        stack.callback(current_meter.reset, token)
         logger = logging.getLogger("mam_bench")
         old_level = logger.level
         if old_level == logging.NOTSET:

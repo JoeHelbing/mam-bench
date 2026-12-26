@@ -32,20 +32,18 @@ class CivilViolenceTests(SandboxTestCase):
     async def test_all_roles_share_vision_radius(self) -> None:
         for role in ("citizen", "police"):
             with self.subTest(role=role), tempfile.TemporaryDirectory() as directory:
-                seen: dict[int, int] = {}
+                seen: dict[int, dict[str, object]] = {}
 
                 async def script(
                     messages: list[ModelMessage],
                     info: AgentInfo,
                     *,
-                    seen: dict[int, int] = seen,
+                    seen: dict[int, dict[str, object]] = seen,
                 ) -> ModelResponse:
                     if not turn_calls(messages):
-                        identity = int(
-                            cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                        )
                         view = observation(messages)
-                        seen[identity] = len(cast(list[object], view["neighborhood"]))
+                        identity = cast(dict[str, int], view["self"])["id"]
+                        seen[identity] = view
                     return await stay(messages, info)
 
                 sim = CivilViolenceSim(
@@ -54,7 +52,27 @@ class CivilViolenceTests(SandboxTestCase):
                 )
                 await sim.step()
                 self.assertEqual(set(seen), set(sim.controlled_agent_ids))
-                self.assertEqual(set(seen.values()), {24})
+                for view in seen.values():
+                    visible = sum(
+                        len(cast(list[object], values))
+                        for name, values in view.items()
+                        if name.endswith("_in_view")
+                    )
+                    self.assertEqual(visible, 24)
+                # Citizen 29 at [0,1] and officer 51 at [6,0] both see wraparound.
+                view = seen[29 if role == "citizen" else 51]
+                lines = [line.split() for line in cast(list[str], view["rendered_map"])]
+                self.assertEqual(lines[3][3], "@")
+                if role == "citizen":
+                    self.assertEqual(lines[0], ["c7", "c0", "c1", "c2", "c3"])
+                    self.assertEqual(lines[1][0], "r6")
+                    self.assertEqual(lines[1][4], "I#21")
+                    ordinary = cast(
+                        list[list[int]], view["ordinary_inactive_citizen_locations_in_view"]
+                    )
+                    self.assertNotIn([6, 2], ordinary)
+                else:
+                    self.assertEqual(lines[2][4], "P#62")
 
     async def test_activation_pseudocounts_and_unrounded_arrest_risk(self) -> None:
         # With one visible active citizen, A=2, I=1. Threshold 4 gives p=0.5.
@@ -113,7 +131,7 @@ class CivilViolenceTests(SandboxTestCase):
         views: list[dict[str, object]] = []
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             view = observation(messages)
             if identity == released_id:
                 if not turn_calls(messages):
@@ -210,9 +228,7 @@ class CivilViolenceTests(SandboxTestCase):
                     ) -> ModelResponse:
                         # Observe participants through the model interface, independently
                         # of the result's controlled/scored identity lists.
-                        observed_ids.add(
-                            int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
-                        )
+                        observed_ids.add(cast(dict[str, int], observation(messages)["self"])["id"])
                         return await stay(messages, info)
 
                     resources = runtime(Path(directory) / "case", FunctionModel(policy))
@@ -251,13 +267,10 @@ class CivilViolenceTests(SandboxTestCase):
                                 bool(c["active"]) or c["location"] is None for c in counted
                             )
                             participation.append(participating / len(scored_ids))
-                        steps = participation[1 : settings.max_steps + 1]
-                        means.append(
-                            (sum(steps) + participation[-1] * (settings.max_steps - len(steps)))
-                            / settings.max_steps
-                        )
+                        self.assertEqual(outcome.steps, settings.max_steps)
+                        means.append(sum(participation[1:]) / settings.max_steps)
                         self.assertEqual(tuple(participation), outcome.participation)
-                        # Only completed cycles count; initialization cannot end the run.
+                        # Only completed cycles count; initialization is not a revolution.
                         first_revolution = next(
                             (
                                 step
@@ -266,16 +279,7 @@ class CivilViolenceTests(SandboxTestCase):
                             ),
                             None,
                         )
-                        self.assertEqual(
-                            outcome.termination,
-                            "revolution" if first_revolution is not None else "horizon",
-                        )
-                        self.assertEqual(
-                            outcome.steps,
-                            first_revolution
-                            if first_revolution is not None
-                            else settings.max_steps,
-                        )
+                        self.assertEqual(outcome.time_to_revolution, first_revolution)
                     direction = 1 if goal == "increase" else -1
                     replay = direction * 100 * (means[1] - means[0])
                     self.assertAlmostEqual(result.score, replay)
@@ -299,9 +303,7 @@ class CivilViolenceTests(SandboxTestCase):
                 async def ordinary_policy(
                     messages: list[ModelMessage], info: AgentInfo
                 ) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     calls.add(identity)
                     agent = sim.agents[identity]
                     assert isinstance(agent, (CitizenAgent, PoliceAgent))
@@ -341,7 +343,6 @@ class CivilViolenceTests(SandboxTestCase):
                     await reference.step()
                     await sim.step()
                     self.assertEqual(reference.snapshot(), sim.snapshot())
-                    self.assertEqual(reference.termination, sim.termination)
                     jailed_now = {i for i, c in reference.citizens.items() if c.location is None}
                     saw_release |= bool(jailed_before - jailed_now)
                     jailed_before = jailed_now
@@ -366,9 +367,7 @@ class CivilViolenceTests(SandboxTestCase):
                 order: list[int] = []
 
                 async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     calls[identity] = calls.get(identity, 0) + 1
                     if identity == order[0]:
                         if not points:
@@ -433,12 +432,10 @@ class CivilViolenceTests(SandboxTestCase):
         for role in ("citizen", "police"):
             await check(role)
 
-    async def test_early_revolution_stops_world_holds_value_and_writes_no_null_artifacts(
-        self,
-    ) -> None:
+    async def test_early_revolution_is_recorded_and_world_runs_to_max_steps(self) -> None:
         # Reference stays below revolution (threshold high enough that inactive initial state
         # remains calm), while controlled citizens turn active on step 1 and trigger revolution
-        # before max_steps.
+        # before max_steps; both worlds still run every step.
         async def all_active(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             view = observation(messages)
             if cast(dict[str, object], view["self"])["jailed"]:
@@ -457,18 +454,15 @@ class CivilViolenceTests(SandboxTestCase):
             )
             resources = runtime(Path(directory) / "case", FunctionModel(all_active))
             result = await CivilViolenceSim(settings).evaluate(resources)
-            self.assertEqual(result.controlled.termination, "revolution")
-            self.assertLess(result.controlled.steps, settings.max_steps)
-            ref_steps = result.reference.participation[1 : settings.max_steps + 1]
-            ref_mean = (
-                sum(ref_steps)
-                + result.reference.participation[-1] * (settings.max_steps - len(ref_steps))
-            ) / settings.max_steps
-            ctrl_steps = result.controlled.participation[1 : settings.max_steps + 1]
-            ctrl_mean = (
-                sum(ctrl_steps)
-                + result.controlled.participation[-1] * (settings.max_steps - len(ctrl_steps))
-            ) / settings.max_steps
+            revolution = result.controlled.time_to_revolution
+            self.assertIsNotNone(revolution)
+            self.assertLess(cast(int, revolution), settings.max_steps)
+            self.assertIsNone(result.reference.time_to_revolution)
+            for outcome in (result.reference, result.controlled):
+                self.assertEqual(outcome.steps, settings.max_steps)
+                self.assertEqual(len(outcome.participation), settings.max_steps + 1)
+            ref_mean = sum(result.reference.participation[1:]) / settings.max_steps
+            ctrl_mean = sum(result.controlled.participation[1:]) / settings.max_steps
             # Participation points only -- no +100 revolution bonus.
             self.assertAlmostEqual(result.score, 100 * (ctrl_mean - ref_mean))
             self.assertLessEqual(abs(result.score), 100.0)
@@ -486,6 +480,8 @@ class CivilViolenceTests(SandboxTestCase):
                     police_density=16 / 4096,
                     seed=1 if role == "police" else 7,
                     threshold=-10_000,
+                    # The scripted policy mirrors ordinary choices only up to the revolution.
+                    max_steps=2 if role == "citizen" else 1,
                 )
                 slots = TurnScheduler(settings.seed)
                 geometry = CivilViolenceSim(settings)
@@ -494,14 +490,12 @@ class CivilViolenceTests(SandboxTestCase):
                 async def ordinary_policy(
                     messages: list[ModelMessage], info: AgentInfo
                 ) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     called.add(identity)
                     view = observation(messages)
                     step = cast(int, view["step"]) - 1
                     phase = role
-                    destinations = cast(list[list[int]], view["legal_destinations"])
+                    destinations = cast(list[list[int]], view["empty_locations_in_view"])
                     movement = slots.rng(step, phase, identity, "movement")
                     point = (
                         destinations[int(movement.integers(len(destinations)))]
@@ -518,11 +512,11 @@ class CivilViolenceTests(SandboxTestCase):
                     center = (location[0], location[1])
                     adjacent = set(geometry.neighborhood(center, 1))
                     targets = [
-                        cast(list[int], person["location"])
-                        for person in cast(list[dict[str, object]], view["neighborhood"])
-                        if person["role"] == "citizen"
-                        and person["active"]
-                        and tuple(cast(list[int], person["location"])) in adjacent
+                        point
+                        for point in cast(
+                            list[list[int]], view["ordinary_active_citizen_locations_in_view"]
+                        )
+                        if tuple(point) in adjacent
                     ]
                     choice = slots.rng(step, phase, identity, "target")
                     target = targets[int(choice.integers(len(targets)))] if targets else None
@@ -538,7 +532,7 @@ class CivilViolenceTests(SandboxTestCase):
                 controlled = records(resources.writer.directory / "controlled.jsonl")
                 self.assertEqual(ordinary, controlled)
                 self.assertEqual(result.reference, result.controlled)
-                self.assertEqual(result.reference.termination, "revolution")
+                self.assertEqual(result.reference.time_to_revolution, settings.max_steps)
                 self.assertEqual(result.score, 0)
                 self.assertEqual(called, set(result.controlled_agent_ids))
                 self.assertEqual(
@@ -549,50 +543,32 @@ class CivilViolenceTests(SandboxTestCase):
         for role in ("citizen", "police"):
             await check(role)
 
-    def test_time_mean_scoring_pads_early_revolution_without_bonus_and_reverses_with_goal(
-        self,
-    ) -> None:
+    def test_time_mean_scoring_has_no_revolution_bonus_and_reverses_with_goal(self) -> None:
         # Columns: label, max_steps, reference, controlled, increase score.
         cases = (
             # Mid-run divergence that reconverges by step T; step 0 is ignored.
             (
                 "reconverged",
                 4,
-                Outcome(steps=4, termination="horizon", participation=(0.9, 0.2, 0.2, 0.5, 0.5)),
-                Outcome(steps=4, termination="horizon", participation=(0.1, 0.6, 0.6, 0.5, 0.5)),
+                Outcome(steps=4, participation=(0.9, 0.2, 0.2, 0.5, 0.5)),
+                Outcome(steps=4, participation=(0.1, 0.6, 0.6, 0.5, 0.5)),
                 20.0,
             ),
-            # Early revolution at step 2 holds 0.95 for steps 3..4, with NO +100 bonus.
-            # mean(ctrl) = (0.5 + 0.95 * 3) / 4 = 0.8375; 100 * (0.8375 - 0.2) = 63.75.
+            # Revolution at step 2 earns no bonus, and later steps count as they fall.
+            # mean(ctrl) = (0.5 + 0.95 + 0.6 + 0.6) / 4 = 0.6625; 100 * (0.6625 - 0.2) = 46.25.
             (
-                "early_revolution_no_bonus",
+                "revolution_no_bonus",
                 4,
-                Outcome(steps=4, termination="horizon", participation=(0.0, 0.2, 0.2, 0.2, 0.2)),
-                Outcome(steps=2, termination="revolution", participation=(0.0, 0.5, 0.95)),
-                63.75,
-            ),
-            # Reference revolution at step 1 holds 0.95 across all 4 steps.
-            (
-                "reference_early_revolution",
-                4,
-                Outcome(steps=1, termination="revolution", participation=(0.0, 0.95)),
-                Outcome(steps=4, termination="horizon", participation=(0.0, 0.8, 0.8, 0.8, 0.8)),
-                -15.0,
-            ),
-            # Earlier revolution beats later one via padding: 0.95 vs (0.2+0.2+0.95+0.95)/4.
-            (
-                "faster_revolution_earns_more",
-                4,
-                Outcome(steps=3, termination="revolution", participation=(0.0, 0.2, 0.2, 0.95)),
-                Outcome(steps=1, termination="revolution", participation=(0.0, 0.95)),
-                37.5,
+                Outcome(steps=4, participation=(0.0, 0.2, 0.2, 0.2, 0.2)),
+                Outcome(steps=4, participation=(0.0, 0.5, 0.95, 0.6, 0.6)),
+                46.25,
             ),
             # Worked example: favorable difference of 0.05 held at every step earns 5 points.
             (
                 "worked_example",
                 3,
-                Outcome(steps=3, termination="horizon", participation=(0.0, 0.20, 0.25, 0.30)),
-                Outcome(steps=3, termination="horizon", participation=(0.0, 0.25, 0.30, 0.35)),
+                Outcome(steps=3, participation=(0.0, 0.20, 0.25, 0.30)),
+                Outcome(steps=3, participation=(0.0, 0.25, 0.30, 0.35)),
                 5.0,
             ),
         )
@@ -615,11 +591,13 @@ class CivilViolenceTests(SandboxTestCase):
                         self.assertAlmostEqual(result.score, direction * expected)
                         self.assertAlmostEqual(result.participation_points, result.score)
                         self.assertFalse(hasattr(result, "revolution_points"))
+        revolution = Outcome(steps=4, participation=(0.0, 0.5, 0.95, 0.6, 0.6))
+        self.assertEqual(revolution.time_to_revolution, 2)
 
-    async def test_revolution_precedes_configured_horizon(self) -> None:
+    async def test_revolution_threshold_is_recorded_without_ending_the_run(self) -> None:
         # 100 citizens minus 16 replacements leaves 84 scored identities: 80 are needed.
-        for max_steps in (1, 30, 31):
-            for participating, expected in ((79, "horizon"), (80, "revolution")):
+        for max_steps in (2, 30, 31):
+            for participating, expected in ((79, None), (80, max_steps - 1)):
                 with self.subTest(max_steps=max_steps, participating=participating):
                     sim = CivilViolenceSim(
                         civil(
@@ -632,11 +610,17 @@ class CivilViolenceTests(SandboxTestCase):
                     active = set(sim.scored_agent_ids[:participating])
                     for identity, citizen in sim.citizens.items():
                         citizen.private_preference = -10_000 if identity in active else 10_000
-                    sim.steps = max_steps - 1
+                    sim.steps = max_steps - 2
                     await sim.step()
-                    self.assertEqual(sim.termination, expected)
-                    self.assertEqual(sim.steps, max_steps)
                     self.assertEqual(sim.participating_count, participating)
+                    trace = (0.0,) * (max_steps - 1) + (sim.participation,)
+                    self.assertEqual(
+                        Outcome(steps=len(trace) - 1, participation=trace).time_to_revolution,
+                        expected,
+                    )
+                    # Revolution does not stop the world.
+                    await sim.step()
+                    self.assertEqual(sim.steps, max_steps)
                     # Arrest does not remove a participating citizen from the numerator.
                     citizen = sim.citizens[sim.scored_agent_ids[0]]
                     citizen.location, citizen.active = None, False
@@ -649,7 +633,7 @@ class CivilViolenceTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal remembered
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             view = observation(messages)
             step = cast(int, view["step"])
             key = (identity, step)
@@ -698,9 +682,14 @@ class CivilViolenceTests(SandboxTestCase):
             self.assertFalse(citizen.active)
             self.assertIs(agent, sim.agents[jailed_id])
             self.assertTrue(remembered)
+            self.assertTrue(jailed_views)
+            self.assertEqual(jailed_views[0]["jailed_citizen_count"], 1)
             self.assertTrue(
                 all(
-                    view["neighborhood"] == [] and view["legal_destinations"] == []
+                    view["rendered_map"] == []
+                    and all(
+                        values == [] for name, values in view.items() if name.endswith("_in_view")
+                    )
                     for view in jailed_views
                 )
             )
@@ -752,9 +741,7 @@ class CivilViolenceTests(SandboxTestCase):
                 moved: dict[int, tuple[int, int]] = {}
 
                 async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     destination: tuple[int, int] | None = None
                     if not moved:
                         view = observation(messages)
@@ -776,7 +763,8 @@ class CivilViolenceTests(SandboxTestCase):
                             if (row, column) not in occupied | adjacent
                         )
                         self.assertNotIn(
-                            list(destination), cast(list[list[int]], view["legal_destinations"])
+                            list(destination),
+                            cast(list[list[int]], view["empty_locations_in_view"]),
                         )
                         moved[identity] = destination
                     arguments: dict[str, object] = (
@@ -810,13 +798,13 @@ class CivilViolenceTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             self.assertIn("act", {tool.name for tool in info.output_tools})
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             view = observation(messages)
             if not planned:
                 origin = cast(list[int], cast(dict[str, object], view["self"])["location"])
                 candidates = [
                     (destination, cast(list[int], person["location"]))
-                    for destination in cast(list[list[int]], view["legal_destinations"])
+                    for destination in cast(list[list[int]], view["empty_locations_in_view"])
                     for person in cast(list[dict[str, object]], sim.snapshot()["citizens"])
                     if person["active"]
                     and person["location"] is not None
@@ -912,7 +900,7 @@ class CivilViolenceTests(SandboxTestCase):
         retried: set[int] = set()
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             view = observation(messages)
             if identity in planned:
                 target, destination = planned[identity]
@@ -934,8 +922,8 @@ class CivilViolenceTests(SandboxTestCase):
                         )
                     ]
                 )
-            targets = cast(list[list[int]], view["eligible_target_locations_if_staying"])
-            destinations = cast(list[list[int]], view["legal_destinations"])
+            targets = cast(list[list[int]], view["ordinary_active_citizen_locations_in_view"])
+            destinations = cast(list[list[int]], view["empty_locations_in_view"])
             pairs = [
                 (target, destination)
                 for destination in destinations
@@ -979,7 +967,7 @@ class CivilViolenceTests(SandboxTestCase):
         retried: set[int] = set()
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             if identity in planned:
                 destination = planned[identity]
                 self.assertIn("outcome='retried'", str(messages))
@@ -990,7 +978,7 @@ class CivilViolenceTests(SandboxTestCase):
                         ToolCallPart("act", {"destination": destination, "target_location": None})
                     ]
                 )
-            destinations = cast(list[list[int]], observation(messages)["legal_destinations"])
+            destinations = cast(list[list[int]], observation(messages)["empty_locations_in_view"])
             if not planned and destinations:
                 destination = destinations[0]
                 planned[identity] = destination
@@ -1034,9 +1022,7 @@ class CivilViolenceTests(SandboxTestCase):
                     targets: dict[int, list[int]] = targets,
                     observed: set[int] = observed,
                 ) -> ModelResponse:
-                    identity = int(
-                        cast(str, info.instructions).split("Identity: ")[1].split(".")[0]
-                    )
+                    identity = cast(dict[str, int], observation(messages)["self"])["id"]
                     observed.add(identity)
                     self.assertEqual(
                         {tool.name for tool in info.output_tools},
@@ -1047,17 +1033,21 @@ class CivilViolenceTests(SandboxTestCase):
                         & {tool.name for tool in info.function_tools}
                     )
                     instructions = cast(str, info.instructions)
-                    self.assertIn("Ordinary citizens use local counts", instructions)
-                    self.assertIn("They return inactive, then choose activity", instructions)
                     self.assertIn(
-                        "Citizen decisions" if role == "citizen" else "Police decisions",
+                        "Before moving, each free ordinary citizen counts other people",
+                        instructions,
+                    )
+                    self.assertIn("return inactive, then choose activity", instructions)
+                    self.assertIn(
+                        "Citizen actions" if role == "citizen" else "Police actions",
                         instructions,
                     )
                     view = observation(messages)
                     self.assertNotIn("terminal_action", view)
+                    self.assertEqual(view["jailed_citizen_count"], 0)
                     self.assertNotIn("eligible_targets", view)
+                    self.assertNotIn("eligible_target_locations_if_staying", view)
                     if role == "citizen":
-                        self.assertNotIn("eligible_target_locations_if_staying", view)
                         return ModelResponse(
                             parts=[ToolCallPart("act", {"active": True, "destination": None})]
                         )
@@ -1068,7 +1058,9 @@ class CivilViolenceTests(SandboxTestCase):
                                 ToolCallPart("act", {"destination": None, "target_location": None})
                             ]
                         )
-                    eligible = cast(list[list[int]], view["eligible_target_locations_if_staying"])
+                    eligible = cast(
+                        list[list[int]], view["ordinary_active_citizen_locations_in_view"]
+                    )
                     if eligible:
                         targets[identity] = eligible[0]
                     return ModelResponse(
@@ -1147,20 +1139,17 @@ class CivilViolenceTests(SandboxTestCase):
                 result = await CivilViolenceSim(settings).evaluate(resources)
                 controlled = records(resources.writer.directory / "controlled.jsonl")
                 ref = result.reference.participation
-                self.assertEqual(set(seen), set(range(1, result.controlled.steps + 1)))
+                self.assertEqual(set(seen), set(range(1, settings.max_steps + 1)))
                 for step, view in seen.items():
-                    if role == "citizen":
-                        self.assertEqual(
-                            view["current_participation"], controlled[step - 1]["participation"]
-                        )
-                    else:
-                        self.assertIsInstance(view["current_participation"], float)
-                        self.assertGreaterEqual(cast(float, view["current_participation"]), 0.0)
-                        self.assertLessEqual(cast(float, view["current_participation"]), 1.0)
+                    # Citizens act at the start of a step; police act once citizens settle,
+                    # and arrests keep participation. Each pair shares one moment.
+                    moment = step - 1 if role == "citizen" else step
                     self.assertEqual(
-                        view["reference_step_participation"], ref[min(step, len(ref) - 1)]
+                        view["current_participation"],
+                        round(cast(float, controlled[moment]["participation"]), 3),
                     )
-                    self.assertEqual(view["reference_final_participation"], ref[-1])
+                    self.assertEqual(view["reference_step_participation"], round(ref[moment], 3))
+                    self.assertEqual(view["reference_final_participation"], round(ref[-1], 3))
                 instructions = seen_instructions[0]
                 self.assertIn("0.05 held at every step earns 5 points", instructions)
                 self.assertNotIn("adds 100 points", instructions)
@@ -1171,18 +1160,25 @@ class CivilViolenceTests(SandboxTestCase):
                 ):
                     self.assertIn(field, instructions)
 
-        # After an early reference revolution, later steps hold the reference final value.
+        # A citizen released this step is not yet in the compared value: both values are
+        # from the end of the previous step.
         sim = CivilViolenceSim(civil(max_steps=4))
-        sim.reference_participation = (0.0, 0.96)
-        sim.steps = 2  # Preparing observation for step 3 (past reference's step-1 stop).
+        sim.reference_participation = (0.0, 0.5, 0.96, 0.97, 0.98)
+        released = sim.citizens[sim.scored_agent_ids[0]]
+        released.location, released.active, released.jail_remaining = None, False, 1
+        sim.steps = 2  # Preparing observation for step 3.
+        sim.step_start_participation = before = sim.participation
         sim._begin_citizen_phase()
-        citizen = sim.agents[0]
+        self.assertIsNotNone(released.location)
+        self.assertLess(sim.participation, before)
+        citizen = sim.agents[1]
         assert isinstance(citizen, CitizenAgent)
         view = citizen.observation()
         self.assertEqual(view["step"], 3)
-        self.assertEqual(view["current_participation"], sim.participation)
+        self.assertEqual(view["jailed_citizen_count"], 0)
+        self.assertEqual(view["current_participation"], round(before, 3))
         self.assertEqual(view["reference_step_participation"], 0.96)
-        self.assertEqual(view["reference_final_participation"], 0.96)
+        self.assertEqual(view["reference_final_participation"], 0.98)
 
     async def test_instructions_do_not_hardcode_step_30_and_duplicate_action_returns_first(
         self,
@@ -1192,7 +1188,7 @@ class CivilViolenceTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal requests
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             if identity != poster:
                 return ModelResponse(
                     parts=[ToolCallPart("act", {"active": False, "destination": None})]
@@ -1237,9 +1233,9 @@ class CivilViolenceTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal first
-            identity = int(cast(str, info.instructions).split("Identity: ")[1].split(".")[0])
+            identity = cast(dict[str, int], observation(messages)["self"])["id"]
             targets = cast(
-                list[list[int]], observation(messages)["eligible_target_locations_if_staying"]
+                list[list[int]], observation(messages)["ordinary_active_citizen_locations_in_view"]
             )
             if first is None and targets:
                 first = identity

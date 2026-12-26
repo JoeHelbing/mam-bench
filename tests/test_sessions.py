@@ -30,14 +30,18 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import RequestUsage
 from pydantic_ai.workspaces import Workspace
+from pydantic_ai_harness.detect_loops import LoopNudgePart
 from pydantic_ai_harness.modal_sandbox import ModalSandboxBackend
+from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT
 
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.communication import MessageBoard
 from mam_bench.config import AgentSettings
 from mam_bench.diagnostics import ExecutionFailure
 from mam_bench.sessions import PROVIDER_RETRY_DELAYS, AgentSessions, Completed, Stopped
-from support import OfflineSandbox, SandboxTestCase
+from mam_bench.simulations.civil_violence.simulation import CivilViolenceSim
+from mam_bench.simulations.schelling.simulation import SchellingSim
+from support import OfflineSandbox, SandboxTestCase, civil, observation, runtime, schelling, stay
 
 
 def _transient_errors() -> list[Exception]:
@@ -248,14 +252,66 @@ class AgentSessionsTests(SandboxTestCase):
                 await task
         self.assertTrue(self.sandboxes[0].closed)
 
+    async def test_turn_prompt_tool_and_workspace_share_one_observation(self) -> None:
+        async def check(role: str, direction: str) -> None:
+            seen: set[int] = set()
+
+            async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                view = observation(messages)
+                replies = {
+                    part.tool_name: part.content
+                    for part in _latest_request(messages).parts
+                    if isinstance(part, ToolReturnPart)
+                }
+                if not replies:
+                    return _response(
+                        ToolCallPart("observe", {}),
+                        ToolCallPart("read_file", {"path": "observation.json"}),
+                    )
+                instructions = info.instructions or ""
+                self.assertTrue(instructions.startswith(f"You are {role} "))
+                self.assertIn(direction, instructions.split("\n\n", 1)[0])
+                self.assertNotIn("software engineering agent", instructions)
+                self.assertIn("Coding environment", instructions)
+                self.assertEqual(replies["observe"], view)
+                # The file tool prefixes its output with the path and line number.
+                file = str(replies["read_file"])
+                self.assertEqual(json.loads(file[file.index("{") :]), view)
+                self.assertEqual(view["message_board"], {"unread_count_at_turn_start": 1})
+                self.assertNotIn("legal_destinations", view)
+                self.assertNotIn("remaining_vacancies", view)
+                seen.add(cast(dict[str, int], view["self"])["id"])
+                return await stay(messages, info)
+
+            with tempfile.TemporaryDirectory() as directory:
+                resources = runtime(Path(directory) / "case", FunctionModel(model))
+                sim = (
+                    SchellingSim(schelling(), runtime=resources)
+                    if role == "Schelling agent"
+                    else CivilViolenceSim(
+                        civil(controlled_role=role.split()[0], police_density=0.25),
+                        runtime=resources,
+                    )
+                )
+                assert sim.sessions is not None
+                async with sim.sessions:
+                    await sim.sessions.board.post("999", "one post")
+                    await sim.step()
+                self.assertEqual(seen, set(sim.controlled_agent_ids))
+
+        await check("Schelling agent", "DECREASE")
+        await check("citizen", "INCREASE")
+        await check("police officer", "INCREASE")
+
     async def test_workspace_is_private_persistent_and_observes_only_local_context(self) -> None:
         async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             instructions = info.instructions or ""
             self.assertIn("Simulation-specific guidance.", instructions)
             self.assertEqual(
-                instructions.count("Use read_messages and post_message to coordinate."), 1
+                instructions.count("Use post_message to broadcast to all model-controlled agents."),
+                1,
             )
-            self.assertIn("Each turn allows up to 25 model requests.", instructions)
+            self.assertIn("up to 25 model requests", instructions)
             names = {tool.name for tool in info.function_tools}
             self.assertIn("shell", names)
             self.assertIn("observe", names)
@@ -443,7 +499,7 @@ class AgentSessionsTests(SandboxTestCase):
                     Agent(FunctionModel(model)), context_window_tokens=260_000, settings=settings
                 )
                 self.assertEqual(await runtime.run("a", "go", deps=None), Completed("ok"))
-                self.assertIn(f"Finish your turn within {expected_timeout}.", seen[0])
+                self.assertIn(f"25 model requests and {expected_timeout}", seen[0])
                 self.assertNotIn("transient API", seen[0])
 
     async def test_provider_errors_that_outlast_retries_stop_the_world(self) -> None:
@@ -922,12 +978,20 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual((await board.read("a")).content, "")
 
     async def test_default_request_limit_stops_successful_read_loop_at_25(self) -> None:
+        prompts: list[str] = []
+
         async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             del info
+            prompts.append(_request_text(_latest_request(messages)))
+            # Even a model ignoring the wrap-up instruction must hit the hard limit.
             return _response(ToolCallPart("read_messages", {}, str(len(messages))))
 
         runtime = AgentSessions(Agent(FunctionModel(model)), context_window_tokens=260_000)
         self.assertEqual(await runtime.run("a", "go", deps=None), Stopped("usage_limit"))
+        parts = [part for message in runtime.history("a") for part in message.parts]
+        self.assertFalse(any(isinstance(part, LoopNudgePart) for part in parts))
+        self.assertEqual(prompts[1:24], [""] * 23)
+        self.assertIn(DEFAULT_WRAP_UP_PROMPT, prompts[24])
         self.assertEqual(runtime.usage.requests, 25)
         self.assertEqual(runtime.usage.tool_calls, 25)
 
@@ -968,7 +1032,7 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual(await runtime.run("a", "go", deps=None), Stopped("retry_exhaustion"))
         self.assertEqual(runtime.usage.requests, 3)
 
-    async def test_compaction_request_budget_stops_turn_and_preserves_session(self) -> None:
+    async def test_compaction_uses_sliding_window_to_save_last_request_for_action(self) -> None:
         model = CompactionModel()
         runtime = AgentSessions(
             Agent(FunctionModel(model)),
@@ -982,14 +1046,16 @@ class AgentSessionsTests(SandboxTestCase):
         self.assertEqual(await runtime.run("a", "A" * 600, deps=None), Completed("normal-1"))
         self.assertEqual(
             await runtime.run("a", "B" * 600, deps=None, usage_limits=UsageLimits(request_limit=1)),
-            Stopped("usage_limit"),
+            Completed("normal-2"),
         )
-        self.assertEqual(runtime.usage.requests, 1)
+        self.assertEqual(runtime.usage.requests, 2)
         self.assertEqual(model.summary_requests, 0)
-        self.assertEqual(await runtime.run("a", "C" * 600, deps=None), Completed("normal-2"))
+        parts = [part for message in runtime.history("a") for part in message.parts]
+        self.assertEqual([p.kind for p in parts if isinstance(p, CompactionPart)], ["truncation"])
+        self.assertEqual(await runtime.run("a", "C" * 600, deps=None), Completed("normal-3"))
         self.assertEqual(model.summary_requests, 1)
 
-    async def test_compaction_fallback_and_unrecoverable_failure(self) -> None:
+    async def test_failed_summaries_fall_back_to_the_sliding_window(self) -> None:
         settings = AgentSettings(
             compaction_trigger_fraction=0.5,
             compaction_tail_tokens=20,
@@ -1002,18 +1068,19 @@ class AgentSessionsTests(SandboxTestCase):
         await runtime.run("a", "A" * 600, deps=None)
         self.assertEqual(await runtime.run("a", "B" * 600, deps=None), Completed("normal-2"))
         self.assertEqual(fallback.summary_requests, 1)
+        # A model that cannot write a valid summary keeps playing on the recent tail.
         broken = CompactionModel(
             summary_error=UnexpectedModelBehavior("Exceeded maximum output retries (2)")
         )
-        failed = AgentSessions(
+        degraded = AgentSessions(
             Agent(FunctionModel(broken)), context_window_tokens=200, settings=settings
         )
-        await failed.run("a", "A" * 600, deps=None)
-        from mam_bench.diagnostics import ExecutionFailure
-
-        with self.assertRaises(ExecutionFailure) as raised:
-            await failed.run("a", "B" * 600, deps=None)
-        self.assertEqual(raised.exception.kind, "compaction")
+        await degraded.run("a", "A" * 600, deps=None)
+        self.assertEqual(await degraded.run("a", "B" * 600, deps=None), Completed("normal-2"))
+        self.assertEqual(broken.summary_requests, 1)
+        parts = [part for message in degraded.history("a") for part in message.parts]
+        self.assertEqual([p.kind for p in parts if isinstance(p, CompactionPart)], ["truncation"])
+        self.assertFalse(any(getattr(part, "content", None) == "A" * 600 for part in parts))
 
     async def test_same_session_serializes_while_other_sessions_can_overlap(self) -> None:
         first_started = asyncio.Event()
@@ -1031,7 +1098,7 @@ class AgentSessionsTests(SandboxTestCase):
 
         runtime = AgentSessions(Agent(FunctionModel(model)), context_window_tokens=260_000)
         first = asyncio.create_task(runtime.run("a", "first", deps=None))
-        await first_started.wait()
+        await asyncio.wait_for(first_started.wait(), timeout=10)
         second = asyncio.create_task(runtime.run("a", "second", deps=None))
         await asyncio.sleep(0)
         self.assertEqual(calls, 1)

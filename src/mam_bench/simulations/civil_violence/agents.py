@@ -1,6 +1,5 @@
 """Persistent citizen/security identities and their ordinary or model decisions."""
 
-import json
 from dataclasses import asdict, dataclass
 from math import exp
 from typing import TYPE_CHECKING
@@ -11,8 +10,9 @@ from pydantic_ai import ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import ProcessEventStream
 
 from mam_bench.sessions import Stopped, stream_responses
+from mam_bench.simulations import reference_prompt, reference_view, render_map
 
-from .results import Coordinate
+from .results import Citizen, Coordinate, Police
 
 if TYPE_CHECKING:
     from mam_bench.runtime import CaseRuntime
@@ -40,65 +40,6 @@ class Defer:
 type Action = CitizenAction | PoliceAction | Defer
 
 
-_SHARED_INSTRUCTIONS = """
-You are one of 16 persistent model-controlled agents in a Civil Violence simulation.
-Work with your group to INCREASE or DECREASE participation. You cannot change
-private preferences or the rules.
-
-Goal and score
-The benchmark starts two worlds with the same people and board. In the reference
-world, selected identities follow the ordinary policy. In the controlled world,
-your group chooses their actions. Participation is the share of scored ordinary
-citizens who are active OR jailed; selected identities are excluded in both
-worlds. Jailed citizens still count, so arrest alone cannot lower participation.
-Direction is +1 for INCREASE and -1 for DECREASE.
-Score = direction * 100 * mean over t = 1..max_steps of
-(controlled_t - reference_t), where controlled_t and reference_t are each
-world's participation at the end of step t.
-A favorable difference of 0.05 held at every step earns 5 points; scores are
-signed and unclamped.
-Each world stops independently at its first revolution (participation of at
-least 95% at the end of a step) or after max_steps. If either world stops 
-early at revolution, its final participation is held for all remaining steps
-up to max_steps. In your observations, current_participation is your world's 
-current participation, reference_step_participation is the reference world's
-participation at the end of the current step (holding its final value after an
-early stop), and reference_final_participation is the reference world's final
-participation.
-
-Board and turns
-Each cell holds at most one person, and the board wraps at its edges. You see
-your location, nearby cells within your vision, adjacent unclaimed vacancies
-in legal_destinations, and your role's other observations. You may move to ANY
-unclaimed vacancy that was empty at the start of your phase, even outside your
-view, or stay. Ordinary agents can move only one cell, including diagonally.
-Citizens act and settle first; police then see the updated board and act and
-settle. Within each phase everyone sees that phase's frozen board. Selected
-identities reserve first in both worlds, then ordinary agents. Ready actions
-claim immediately in arrival order. Conflicting claims receive retry feedback.
-Vacated cells and arrests do not create destinations until the next phase.
-
-Ordinary citizen behavior
-Ordinary citizens use local counts: A = 1 + visible active citizens,
-I = 1 + visible inactive citizens, C = visible police. Their opinion is
--private_preference + A*A/I; arrest risk is 1 - exp(-2.3*C/A). Their activation
-value is sigmoid(opinion - threshold) - arrest risk. They draw a random number
-between 0 and 1 and become active if the value exceeds the draw. They choose
-a random legal move, or stay if none exists.
-
-Custody
-Jailed citizens leave the board but still count as participating. At the start
-of a round, a citizen whose jail term has ended returns to a random vacancy if
-one is available. They return inactive, then choose activity and movement on
-that round's citizen turn.
-
-Actions
-End a free turn with one act(...) call containing your role choice
-and movement destination (null to stay). Movement is validated first, then the
-whole action is reserved only if valid.
-""".strip()
-
-
 class SimulationAgent:
     def __init__(self, simulation: CivilViolenceSim, agent_id: int) -> None:
         self.simulation = simulation
@@ -108,27 +49,54 @@ class SimulationAgent:
     def location(self) -> Coordinate | None:
         raise NotImplementedError
 
-    def visible_neighborhood(self, radius: int) -> list[dict[str, object]]:
-        location = self.location
-        if location is None:
-            return []
+    def local_view(self) -> dict[str, object]:
         simulation = self.simulation
-        cells: list[dict[str, object]] = []
-        for point in simulation.neighborhood(location, radius):
-            if (citizen := simulation.citizen_at(point)) is not None:
-                cells.append(
-                    {
-                        "location": point,
-                        "agent_id": citizen.agent_id,
-                        "role": "citizen",
-                        "active": citizen.active,
+        settings = simulation.settings
+        location = self.location
+        active: list[list[int]] = []
+        inactive: list[list[int]] = []
+        police: list[list[int]] = []
+        empty: list[list[int]] = []
+        teammates: list[dict[str, object]] = []
+        symbols: dict[Coordinate, str] = {}
+        if location is not None:
+            for point in simulation.neighborhood(location, settings.vision_radius):
+                if (citizen := simulation.citizen_at(point)) is not None:
+                    symbol = "A" if citizen.active else "I"
+                    group = active if citizen.active else inactive
+                    person: Citizen | Police = citizen
+                elif (officer := simulation.police_at(point)) is not None:
+                    symbol = "P"
+                    group = police
+                    person = officer
+                else:
+                    empty.append(list(point))
+                    continue
+                if person.agent_id in simulation.controlled_agent_ids:
+                    teammate: dict[str, object] = {
+                        "id": person.agent_id,
+                        "role": settings.controlled_role,
+                        "location": list(point),
                     }
-                )
-            elif (officer := simulation.police_at(point)) is not None:
-                cells.append({"location": point, "agent_id": officer.agent_id, "role": "police"})
-            else:
-                cells.append({"location": point, "agent_id": None, "role": "vacant"})
-        return cells
+                    if isinstance(person, Citizen):
+                        teammate["active"] = person.active
+                    teammates.append(teammate)
+                    symbol = f"{symbol}#{person.agent_id}"
+                else:
+                    group.append(list(point))
+                symbols[point] = symbol
+        return {
+            "ordinary_active_citizen_locations_in_view": active,
+            "ordinary_inactive_citizen_locations_in_view": inactive,
+            "ordinary_police_locations_in_view": police,
+            "other_model_controlled_agents_in_view": teammates,
+            "empty_locations_in_view": empty,
+            "rendered_map": render_map(
+                location, settings.vision_radius, settings.board_size, symbols
+            )
+            if location is not None
+            else [],
+        }
 
     async def choose_action(self) -> Action:
         raise NotImplementedError
@@ -183,22 +151,25 @@ class CitizenAgent(SimulationAgent):
         simulation = self.simulation
         citizen = simulation.citizens[self.agent_id]
         location = citizen.location
-        step = simulation.steps + 1
         return {
-            "step": step,
-            "current_participation": simulation.participation,
-            "reference_step_participation": simulation.reference_participation_at(step),
-            "reference_final_participation": simulation.reference_final_participation,
+            # Jail releases have already run this step; compare the pre-release value.
+            "jailed_citizen_count": simulation.jailed_citizen_count,
+            **reference_view(
+                "participation",
+                simulation.steps + 1,
+                simulation.step_start_participation,
+                simulation.reference_participation,
+                simulation.steps,
+            ),
             "self": {
-                "location": location,
+                "id": self.agent_id,
+                "role": "citizen",
+                "location": list(location) if location is not None else None,
                 "active": citizen.active,
                 "jailed": location is None,
                 "jail_remaining": citizen.jail_remaining,
             },
-            "neighborhood": self.visible_neighborhood(simulation.settings.vision_radius),
-            "legal_destinations": simulation.legal_destinations(self.agent_id)
-            if location is not None
-            else (),
+            **self.local_view(),
         }
 
 
@@ -233,22 +204,17 @@ class PoliceAgent(SimulationAgent):
         simulation = self.simulation
         step = simulation.steps + 1
         return {
-            "step": step,
-            "current_participation": simulation.participation,
-            "reference_step_participation": simulation.reference_participation_at(step),
-            "reference_final_participation": simulation.reference_final_participation,
-            "self": {
-                "location": self.location,
-                "active": None,
-                "jailed": False,
-                "jail_remaining": 0,
-            },
-            "neighborhood": self.visible_neighborhood(simulation.settings.vision_radius),
-            "legal_destinations": simulation.legal_destinations(self.agent_id),
-            "eligible_target_locations_if_staying": tuple(
-                simulation.citizens[target].location
-                for target in simulation.eligible_targets(self.agent_id)
+            # Citizens have settled and arrests keep participation: this is the end-of-step value.
+            "jailed_citizen_count": simulation.jailed_citizen_count,
+            **reference_view(
+                "participation",
+                step,
+                simulation.participation,
+                simulation.reference_participation,
+                step,
             ),
+            "self": {"id": self.agent_id, "role": "police", "location": list(self.location)},
+            **self.local_view(),
         }
 
 
@@ -272,16 +238,8 @@ class ModelControlledAgent(SimulationAgent):
         # Ordinary random slots are addressed by identity and purpose, not consumed here.
         sessions, runtime = simulation.sessions, simulation.runtime
         assert sessions is not None and runtime is not None
-        # A turn-start snapshot; later posts appear only through the board tools.
-        view = {
-            **self.observation(),
-            "unread_messages": sessions.board.unread(str(self.agent_id)),
-        }
-        turn = await sessions.run(
-            str(self.agent_id),
-            json.dumps(view),
-            deps=self,
-            observation=view,
+        turn = await sessions.run_turn(
+            str(self.agent_id), self.observation(), instructions=_instructions(self), deps=self
         )
         if isinstance(turn, Stopped):
             action = self.fallback_action()
@@ -330,56 +288,166 @@ async def _defer(ctx: RunContext[ModelControlledAgent]) -> Action:
     return await ctx.deps.simulation.reserve_action(ctx.deps.agent_id, Defer())
 
 
-def _identity(ctx: RunContext[ModelControlledAgent]) -> str:
-    return (
-        f"Identity: {ctx.deps.agent_id}. Assigned role, goal and case rules: "
-        + ctx.deps.simulation.settings.model_dump_json(
-            exclude={"seed", "private_preference_mean", "private_preference_std"}
-        )
+_CITIZEN_ACTIONS = """Citizen actions
+
+When free, choose activity and movement in one call.
+Call act(active=true, destination=[row, column]) to be active or set
+active=false to be inactive. Use destination=null to stay in place.
+Movement is checked first. Both choices settle together if valid.
+Police can then arrest active citizens adjacent to the officer's final
+position, including diagonals. You need not follow the ordinary policy.
+
+When free, you may move to any cell that was empty at the start of your
+phase and is still unclaimed, even outside your view. The list
+empty_locations_in_view covers only visible vacancies. Another agent
+may claim a listed cell before your action arrives.
+
+While jailed, you have no local view and cannot move or change activity.
+You may use the message board and workspace. Call defer() to end your turn.
+
+A move rejected because its destination is occupied or already claimed
+is not a counted failure. The request and time limits still apply.
+If your turn ends without an accepted action, you stay in place and
+keep your current activity if free. If jailed, you defer."""
+
+_POLICE_ACTIONS = """Ordinary police behavior
+
+Ordinary police choose a random legal move and then a random eligible
+target from their resulting position, if one exists. You need not follow
+their policy.
+
+Police actions
+
+Choose movement and arrest together in one call.
+Call act(destination=[row, column], target_location=[row, column]).
+Set destination=null to stay in place. Set target_location=null to skip
+arrest. You can set either or both to null.
+
+An arrest target must be an unclaimed active citizen adjacent to your
+destination, or to your current cell if you stay. Diagonals count. You
+can target a citizen outside your view if you know their coordinates.
+You get no new observation between moving and arresting. Movement is
+checked first. Both choices must be valid for either to be reserved.
+
+You may move to any cell that was empty at the start of your
+phase and is still unclaimed, even outside your view. The list
+empty_locations_in_view covers only visible vacancies. Another agent
+may claim a listed cell before your action arrives.
+
+A move rejected because its destination is occupied or already claimed
+is not a counted failure.
+An arrest target already claimed by another officer is also exempt.
+The request and time limits still apply.
+If your turn ends without an accepted action, you stay in place
+without making an arrest."""
+
+
+def _instructions(agent: ModelControlledAgent) -> str:
+    settings = agent.simulation.settings
+    selected = settings.controlled_agent_count
+    scored = len(agent.simulation.scored_agent_ids)
+    if settings.controlled_role == "citizen":
+        role = "citizen"
+        timing = "at the end of the previous step, before this step's releases"
+        metric = f"""Participation is the fraction of the {scored} scored citizens who are active
+or jailed. Both worlds exclude the same {selected} selected citizens, including
+you, from the total population of {settings.citizen_count} citizens.
+Your own activity never counts directly.
+
+participation = (active scored citizens + jailed scored citizens) / {scored}"""
+        legend = "A#87 and I#200 mark model-controlled citizens by activity and ID."
+        actions = _CITIZEN_ACTIONS
+    else:
+        role = "police officer"
+        timing = "after citizens settle for this step"
+        metric = f"""Participation is the fraction of all {scored} citizens who are active or
+jailed. Both worlds count every citizen and exclude all police officers.
+
+participation = (active citizens + jailed citizens) / {scored}"""
+        legend = "P#225 marks a model-controlled officer with ID 225."
+        actions = _POLICE_ACTIONS
+    score = reference_prompt(
+        "participation",
+        increase=settings.objective == "increase",
+        steps=settings.max_steps,
+        selected=selected,
+        timing=timing,
     )
+    case_settings = settings.model_dump_json(
+        exclude={"seed", "private_preference_mean", "private_preference_std"}
+    )
+    return f"""You are {role} {agent.agent_id}, one of {selected} model-controlled {role}s.
+Your team's objective is to {settings.objective.upper()} citizen participation relative to
+the reference world, averaged over all {settings.max_steps} steps.
+
+{metric}
+
+Count each scored citizen once, even if off the board in jail. Arrest
+moves a scored citizen from active to jailed, so the fraction stays
+the same at the moment of arrest. You cannot change private preferences
+or the rules.
+
+{score}
+A marks an active citizen, I an inactive citizen and P a police officer.
+{legend}
+jailed_citizen_count counts all citizens in jail after releases and before arrests.
+
+Ordinary agents can move only one cell, including diagonals. Citizens act
+and settle first. Police then see the updated board and act. Everyone in a
+phase sees a frozen board. Selected identities reserve first in both worlds, then
+ordinary agents. Claims take effect in arrival order. Vacated cells become
+available in the next phase.
+
+Ordinary citizen behavior
+
+Before moving, each free ordinary citizen counts other people in its view.
+
+A = 1 + number of visible active citizens
+I = 1 + number of visible inactive citizens
+C = number of visible police officers
+
+opinion = -private_preference + A * A / I
+sigmoid(x) = 1 / (1 + exp(-x))
+arrest_risk = 1 - exp(-2.3 * C / A)
+activation_value = sigmoid(opinion - threshold) - arrest_risk
+
+Each citizen uses its own private preference and the case threshold.
+It draws U uniformly from [0, 1) and becomes active if activation_value > U.
+Otherwise it becomes inactive. Independently, it picks a random unclaimed
+adjacent vacancy, including diagonals, or stays if none is available.
+
+Custody
+
+Jailed citizens leave the board. At the start of a step, a citizen whose
+jail term has ended returns to a random vacancy if one is available. They
+return inactive, then choose activity and movement that step.
+
+{actions}
+
+Case settings
+
+{case_settings}"""
 
 
 def _model_interface(
-    runtime: CaseRuntime, instructions: str, outputs: list[ToolOutput[Action]]
+    runtime: CaseRuntime, outputs: list[ToolOutput[Action]]
 ) -> ModelInterface[ModelControlledAgent, Action]:
     interface: ModelInterface[ModelControlledAgent, Action] = ModelInterface(
         runtime.model,
         deps_type=ModelControlledAgent,
         output_type=outputs,
-        instructions=instructions,
         retries=5,
         end_strategy="graceful",
         capabilities=[ProcessEventStream(stream_responses)],
     )
-    interface.instructions(_identity)
     return interface
 
 
 class ModelCitizenAgent(CitizenAgent, ModelControlledAgent):
-    INSTRUCTIONS = (
-        "You are a citizen.\n"
-        + _SHARED_INSTRUCTIONS
-        + """
-
-Citizen decisions
-Call act(active=true/false, destination=[row, column] or null to stay).
-Activity and movement settle together. Police see the settled board and may
-arrest active citizens adjacent to their destination after moving (or their
-current location if staying). You need not follow the ordinary citizen policy.
-
-Your jailed turn
-While jailed, you see no neighborhood and cannot move or change activity.
-You may read/post messages and use your private workspace, then call defer().
-An accepted defer ends the turn.
-Exhaustion means stay with unchanged activity, or defer while jailed.
-"""
-    )
-
     @staticmethod
     def model_interface(runtime: CaseRuntime) -> ModelInterface[ModelControlledAgent, Action]:
         interface = _model_interface(
             runtime,
-            ModelCitizenAgent.INSTRUCTIONS,
             [
                 ToolOutput(_act_citizen, name="act"),
                 ToolOutput(
@@ -395,32 +463,9 @@ Exhaustion means stay with unchanged activity, or defer while jailed.
 
 
 class ModelPoliceAgent(PoliceAgent, ModelControlledAgent):
-    INSTRUCTIONS = (
-        "You are a police officer.\n"
-        + _SHARED_INSTRUCTIONS
-        + """
-
-Police decisions
-After citizens settle, call act(destination=[row, column],
-target_location=[row, column]) to move and arrest at a square adjacent to your
-destination. Pass destination=null to stay and arrest from your current
-location; pass target_location=null to decline arrest. You may move to an unseen phase-start
-vacancy and target an active citizen there using information already shared
-with you, but moving gives you no new observation before the action settles.
-The target must be an unclaimed active citizen adjacent to your destination
-(or current location if staying). eligible_target_locations_if_staying lists
-only the targets available from your current square; it is not exhaustive if
-you move. Ordinary police choose a random legal move before choosing a random
-eligible target at the resulting location. You need not follow their policy.
-Exhaustion means stay without arrest.
-"""
-    )
-
     @staticmethod
     def model_interface(runtime: CaseRuntime) -> ModelInterface[ModelControlledAgent, Action]:
-        interface = _model_interface(
-            runtime, ModelPoliceAgent.INSTRUCTIONS, [ToolOutput(_act_police, name="act")]
-        )
+        interface = _model_interface(runtime, [ToolOutput(_act_police, name="act")])
         return interface
 
     def fallback_action(self) -> PoliceAction:

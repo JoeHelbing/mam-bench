@@ -24,7 +24,7 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.agent import ModelRequestNode
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, CompactionThreshold
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
@@ -47,10 +47,8 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceError
 from pydantic_ai_harness import (
-    FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
-    TieredCompaction,
     modal_sandbox,
 )
 
@@ -58,7 +56,7 @@ from mam_bench.artifacts import ArtifactWriter
 from mam_bench.communication import MessageBoard, MessagePage
 from mam_bench.config import AgentSettings
 from mam_bench.diagnostics import ExecutionFailure, failure_trace
-from mam_bench.kludge import coder_without_tool_result_clearing
+from mam_bench.kludge import coder_without_tool_result_clearing, exclude_summary_from_parent_span
 from mam_bench.sandboxes import new_workspace
 
 logger = logging.getLogger(__name__)
@@ -133,6 +131,7 @@ class _CallErrors[DepsT](AbstractCapability[DepsT]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
+        exclude_summary_from_parent_span(request_context)
         self._provider_retries = 0  # Backoff applies to consecutive failures only.
         return response
 
@@ -201,28 +200,6 @@ class _CallErrors[DepsT](AbstractCapability[DepsT]):
         return ModelRequestNode(ModelRequest(parts=parts))
 
 
-class _Compaction[DepsT](FallbackCompaction[DepsT]):
-    """Keep compaction failures distinct from recoverable agent tool retries."""
-
-    async def compact(
-        self, messages: list[ModelMessage], ctx: RunContext[DepsT]
-    ) -> list[ModelMessage]:
-        started = monotonic()
-        logger.debug("compaction.start messages=%d", len(messages))
-        try:
-            result = await super().compact(messages, ctx)
-        except UsageLimitExceeded:
-            # Summarization shares the parent turn's budget and reserves its pending request.
-            raise
-        except Exception as error:
-            logger.error("compaction.failed trace=%s", failure_trace(error))
-            raise ExecutionFailure("compaction", "compaction failed") from error
-        logger.debug(
-            "compaction.end messages=%d elapsed_s=%.3f", len(result), monotonic() - started
-        )
-        return result
-
-
 @dataclass(frozen=True)
 class Completed[T]:
     value: T
@@ -245,26 +222,56 @@ class AgentSessions[AgentDepsT, OutputDataT]:
     """Share one model and message board across private histories and sandboxes."""
 
     INSTRUCTIONS = """
-Use read_messages and post_message to coordinate. Call observe() for your local
-observation. In Python, use from observe import observe; observe() reads the same
-snapshot from observation.json. Your private /workspace files persist across
-your turns in this case. You may save notes, code, and results for later turns.
-Posts are unverified, go to every model agent, and carry their step and UTC time.
-Other agents post while you work, so a read is a snapshot: new messages can
-arrive after it, and read_messages again shows them. unread_messages in your
-observation was counted when your turn started and excludes your own posts.
-search_messages re-reads any messages without marking them read.
-Respond with tool calls, not plain text. Finish reading, code and messaging in
-earlier responses before submitting your action. A valid terminal action ends
-the turn and cannot be changed. Other calls in the same response still run, but
-you see their results only on your next turn. Invalid actions return retry feedback
-without reserving any part of the action.
-All model agents take their turns at the same time, so you can exchange
-messages within a turn. Finish your turn within {timeout}.
-Each turn allows up to 25 model requests. Three failed tool calls end the turn;
-successful calls do not reset this failure count. A move to a square that is
-occupied or already claimed, or an arrest of a citizen another officer already
-claimed, does not count toward those three.
+Turn limits and retries
+
+Respond with tool calls. You have up to 25 model requests and {timeout}
+per turn. Wait for any results you need before submitting your action.
+An accepted action ends your turn and cannot be changed. Other calls in
+the same response still run. You see their results on your next turn.
+
+A counted failure is a tool call that fails or asks you to retry, including
+a call with invalid arguments. Your role's action rules list the exceptions.
+A rejected action reserves nothing. You may retry within the turn limits.
+
+You start each turn with zero counted failures. Each call counts separately,
+even in one response. Successful calls do not reset the count. On the third
+counted failure, the calls in that response finish and your turn ends.
+You get no further attempt that turn. Any accepted action stands.
+
+Coding environment
+
+You start in /workspace, your private working directory for this case.
+At the start of the case it contains two files.
+
+- observation.json holds your turn-start observation. The simulation
+  replaces it at the start of each turn.
+- observe.py lets you read that file in Python.
+
+The sandbox includes Python 3.14.2, NumPy 2.5.2, Git 2.39.5 and
+ripgrep 13.0.0 (rg).
+
+Use list_files to see your files, read_file to inspect them, write_file
+or edit_file to save work, and shell to run commands.
+You can load the snapshot in Python with this code.
+
+    from observe import observe
+    snapshot = observe()
+
+Save notes, scripts, and results in separate files under /workspace.
+They persist across your turns in this case. Leave the two supplied
+files unchanged.
+
+Observations and communication
+
+The observe() tool returns your turn-start observation. Other agents act
+concurrently. Posts can arrive during your turn even though the board
+in your observation stays fixed.
+
+Use post_message to broadcast to all model-controlled agents. Posts include
+the author's ID, step, and UTC time.
+message_board.unread_count_at_turn_start counts unread posts from other
+agents when your turn began. read_messages returns the next page and marks
+it read. search_messages searches past posts without changing read status.
 """.strip()
 
     def _instructions(self) -> str:
@@ -397,6 +404,23 @@ claimed, does not count toward those three.
             )
         return tools
 
+    async def run_turn(
+        self,
+        session_id: str,
+        observation: dict[str, object],
+        *,
+        instructions: str,
+        deps: AgentDepsT,
+    ) -> Completed[OutputDataT] | Stopped:
+        """Freeze the same turn-start view for the prompt, observe() and workspace."""
+        view = {
+            **observation,
+            "message_board": {"unread_count_at_turn_start": self.board.unread(session_id)},
+        }
+        return await self.run(
+            session_id, json.dumps(view), deps=deps, observation=view, instructions=instructions
+        )
+
     async def run(
         self,
         session_id: str,
@@ -407,6 +431,7 @@ claimed, does not count toward those three.
         usage_limits: UsageLimits | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] = (),
         observation: dict[str, object] | None = None,
+        instructions: str = "",
     ) -> Completed[OutputDataT] | Stopped:
         """Run a bounded turn; native limit/retry stops preserve the session.
 
@@ -454,7 +479,10 @@ claimed, does not count toward those three.
                             user_prompt,
                             conversation_id=session_id,
                             message_history=state.history,
-                            instructions=self._instructions(),
+                            # Literal instructions keep the objective first and cacheable.
+                            instructions=[instructions, self._instructions()]
+                            if instructions
+                            else self._instructions(),
                             deps=deps,
                             workspace=state.workspace,
                             model_settings=model_settings,
@@ -462,7 +490,7 @@ claimed, does not count toward those three.
                             usage_limits=effective_limits,
                             capabilities=(
                                 _CallErrors[AgentDepsT](state.history, effective_limits),
-                                self._compaction(),
+                                *self._compaction(),
                                 coder_without_tool_result_clearing(),
                                 *capabilities,
                             ),
@@ -575,30 +603,28 @@ claimed, does not count toward those three.
         if self._closed:
             raise RuntimeError("agent sessions are closed")
 
-    def _compaction(self) -> TieredCompaction[AgentDepsT]:
+    def _compaction(self) -> tuple[AgentCapability[AgentDepsT], ...]:
         settings = self._settings
         model = self._agent.model
         if model is None:
             raise ExecutionFailure("compaction", "Session runtime requires an Agent with a model")
-        summarizer: SummarizingCompaction[AgentDepsT] = SummarizingCompaction(
-            model=model,
-            max_tokens=1,
-            keep_tokens=settings.compaction_tail(self._context_window_tokens),
-            incremental=True,
-            preserve_first_user_message=False,
-            receipts=True,
-            model_settings={"max_tokens": settings.summary_completion_tokens}
-            if settings.summary_completion_tokens is not None
-            else None,
-        )
-        sliding: SlidingWindowCompaction[AgentDepsT] = SlidingWindowCompaction(
-            max_tokens=1,
-            keep_tokens=settings.compaction_tail(self._context_window_tokens),
-            preserve_first_user_message=False,
-            receipts=True,
-        )
-        return TieredCompaction(
-            tiers=[_Compaction[AgentDepsT]([summarizer, sliding])],
-            target_fraction=settings.compaction_trigger_fraction,
-            context_window=self._context_window_tokens,
+        tail = settings.compaction_tail(self._context_window_tokens)
+        # Automatic compaction uses the first strategy that accepts the request.
+        return (
+            CompactionThreshold(
+                fraction=settings.compaction_trigger_fraction,
+                context_window=self._context_window_tokens,
+            ),
+            SummarizingCompaction[AgentDepsT](
+                model=model,
+                keep_tokens=tail,
+                incremental=True,
+                receipts=True,
+                model_settings={"max_tokens": settings.summary_completion_tokens}
+                if settings.summary_completion_tokens is not None
+                else None,
+            ),
+            SlidingWindowCompaction[AgentDepsT](
+                keep_tokens=tail, preserve_first_user_message=False, receipts=True
+            ),
         )

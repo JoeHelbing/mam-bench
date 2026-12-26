@@ -33,7 +33,7 @@ immediately after settlement. Civil Violence writes one state per full cycle,
 not separate phase snapshots. States contain stable identities, locations,
 simulation-specific state, and intermediate measurements. Case results contain
 the exact settings, scored/controlled identities, both outcomes (reference and
-controlled) and termination, and the case score. Those same result objects feed
+controlled), and the case score. Those same result objects feed
 saved and displayed totals.
 The effective setup records discovered context/capabilities separately from
 requested settings. It does not claim to know unreported endpoint generation
@@ -44,9 +44,7 @@ effort logs `reasoning_effort.unadvertised` without stopping the run, because
 OpenRouter can remap such efforts silently. Before any case starts, one probe
 request with the run's settings must succeed; a refusal stops setup with kind
 `provider_probe` and the provider's reason. The probe is not instrumented, so
-run statistics exclude it. `logs.jsonl` records each distinct request body once
-as `request.wire`, with conversation `messages`/`input` omitted because traces
-already hold them. Native CLI telemetry records request/token/cache
+run statistics exclude it. Native CLI telemetry records request/token/cache
 usage, including summary calls and requests completed before a later failure.
 An absent or zero cache-token count does not establish a measured cache miss.
 Native model spans retain per-response usage. Direct library users can
@@ -129,8 +127,15 @@ no extra penalty beyond their effect on the world.
 Permanent HTTP errors (including invalid credentials or request parameters),
 turn deadlines, persistence failures, and simulation defects still stop the
 invocation and cancel outstanding turns. Completed records remain available.
-Native compaction runs before requests; a server-rejected context overflow
-follows normal provider-failure handling.
+
+When estimated context exceeds the configured threshold, the same model
+summarizes older messages and keeps recent history intact. If the summary fails,
+would not shrink the history, or would leave too few requests to finish the
+turn, compaction can keep just the recent history instead. This truncation
+does not count as a simulation fallback. If a provider reports a context
+overflow before billed output, Pydantic AI can compact and retry the request
+once. Unrecovered overflows follow normal provider-failure handling.
+
 Failure records are best effort; failure to write one is logged without masking
 the original error. Both run and case `failure.json` retain the error message
 and complete traceback, including chained causes. The raised `BenchmarkRunFailure`
@@ -144,59 +149,23 @@ nested summarizer requests. Set `MAM_BENCH_LOG_LEVEL` to override the YAML
 including errors received inside successful HTTP streaming responses. Native
 spans retain their original error details.
 
-The CLI collects all three telemetry signals locally using standard SDK JSON
-exporters. Native instrumentation includes prompts, replies, reasoning, and tool
-arguments/results by default, both locally and when sending to Logfire.
-Request/tool spans export when they finish; metrics export every 30 seconds and
-at orderly shutdown. Read each JSONL record independently;
-the console-export JSON is a diagnostic format, not an OTLP protobuf dump.
-Native `gen_ai.agent.call.id` identifies an agent call and
-`gen_ai.conversation.id` identifies the session. Use these attributes to group
-related request and tool spans.
+The CLI writes telemetry only to the run directory. Read each JSONL record
+independently. Treat these files as sensitive because they include conversations,
+tool arguments and results, and provider error details.
 
-The CLI reads `LOGFIRE_TOKEN` from the environment or the working directory's
-`.env` file to enable background OTLP HTTP delivery to Logfire. Environment
-values override `.env`, including an empty token to disable cloud delivery.
-`LOGFIRE_BASE_URL` follows the same precedence and defaults to
-`https://logfire-us.pydantic.dev`; use the base URL for the region of the token.
-Keep `.env` private and Git-ignored; put no credentials in YAML or Git.
-The startup log records `telemetry.export destination=logfire` or `local` and
-the run ID. This reports configuration; exporter failures are logged separately.
-Library collection remains local unless `send_to_logfire=True` is requested.
-Local collection works without a Logfire account or token. Remote delivery
-errors do not fail agent turns; HTTP exports have a three-second timeout.
-An abrupt process kill can lose unfinished spans and buffered cloud records.
+- `telemetry/traces.jsonl` records completed request and tool spans. On model
+  requests, `model_request_parameters` contains Pydantic AI's output configuration
+  and tool definitions. The benchmark does not record outgoing HTTP payloads.
+  Binary content capture is disabled.
+- `telemetry/logs.jsonl` records package logs at the configured level.
+- `telemetry/metrics.jsonl` records metrics every 30 seconds and at orderly
+  shutdown. Counters and histograms report changes since the previous collection.
 
-Each signal already carries the generated `mam_bench.run_id` resource attribute.
-Dashboards should select that attribute through a query-backed Logfire variable,
-so a new run requires no query edits. For a batch of runs, its launcher can set
-one shared `mam_bench.campaign` label in the standard `OTEL_RESOURCE_ATTRIBUTES`
-environment variable. The native SDK includes it on traces, logs and metrics;
-the benchmark needs no campaign registry, path discovery or new YAML fields.
-Use explicit selectors when campaigns overlap. Server/GPU measurements belong
-to their host or serving process; a separately observed benchmark status must
-not label those measurements as belonging to an old campaign.
-
-For example, a Logfire query-backed list variable named `run_id` can use:
-
-```sql
-SELECT otel_resource_attributes->>'mam_bench.run_id' AS run_id
-FROM records
-WHERE service_name = 'mam-bench'
-  AND otel_resource_attributes->>'mam_bench.run_id' IS NOT NULL
-GROUP BY 1
-ORDER BY max(start_timestamp) DESC
-```
-
-Panels filter with `otel_resource_attributes->>'mam_bench.run_id' = $run_id`.
-Use the same pattern for an optional campaign label. The dropdown is populated
-from recorded data, rather than a maintained list of dated campaign names.
-See [Logfire dashboard variables](https://pydantic.dev/docs/logfire/observe/dashboards/#variables)
-and [native OTel resource labels](https://opentelemetry.io/docs/languages/sdk-configuration/general/#otel_resource_attributes).
-
-Native telemetry retains conversation content, exception messages, stacktraces
-and span status descriptions. Model request parameters and binary content are
-not captured. The same records go to Logfire when export is explicitly enabled.
+An abrupt shutdown can lose unfinished spans and buffered records.
+Group spans by `gen_ai.agent.call.id` for an agent call or
+`gen_ai.conversation.id` for a session. All three signals carry
+`mam_bench.run_id`. To group runs, set a shared `mam_bench.campaign` label
+in `OTEL_RESOURCE_ATTRIBUTES` before starting each run.
 
 Library imports do not initialize telemetry. `collect_telemetry(directory)`
 owns one invocation's process-wide agent instrumentation and scoped package

@@ -57,11 +57,55 @@ class SessionsTests(SandboxTestCase):
                 tools = [m["content"] for m in e["body"]["messages"] if m["role"] == "tool"]
                 self.assertEqual("unseen-post" in str(tools), e["step"] == 4)
 
+    async def test_file_receipt_needs_attachment_details_in_model_input(self) -> None:
+        runtime = self.runtime(
+            "echo payload > note; swarmchat send general --attach note; mam end",
+            "swarmchat read | awk 'NR == 2 {print $1}'",
+            "swarmchat read --json",
+            "swarmchat read",
+            "mam end",
+        )
+        await SchellingSim(schelling(max_steps=2, controlled_agent_count=2)).evaluate(runtime)
+        events = records(self.root / "case" / "events.jsonl")
+        for identity in (0, 24):
+            own = [e for e in events if e["agent_id"] == identity]
+            reads = [json.loads(e["body"])["messages"] for e in own if e.get("method") == "read"]
+            post = reads[0][0]
+            results = [e["output"] for e in own if e["kind"] == "result" and e["step"] == 2]
+            self.assertEqual(results[0].splitlines()[0], post["id"])
+            self.assertNotIn(post["attachments"][0]["id"], results[0])
+            self.assertEqual([len(page) for page in reads], [1, 1, 0])
+            self.assertIn(post["attachments"][0]["id"], results[1])
+
+    async def test_shared_move_syntax_help_bounds_and_retry(self) -> None:
+        for world, size, col in (
+            (SchellingSim(schelling(max_steps=1, controlled_agent_count=2)), 8, 2),
+            (CivilViolenceSim(civil(board_size=10, max_steps=1)), 10, 5),
+        ):
+            with self.subTest(size=size):
+                runtime = self.runtime(
+                    "mam --help; mam move -1 0; mam move A 0; mam move 1; "
+                    f"mam move 0 {size}; mam move 0 {col}; mam end",
+                    path=self.root / str(size),
+                )
+                await world.evaluate(runtime)
+                events = records(runtime.writer.directory / "events.jsonl")
+                commands = [e for e in events if e["kind"] == "mam"]
+                for e in commands:
+                    args = e["command"]
+                    if args == ["--help"]:
+                        self.assertEqual(e["status"], 200)
+                        self.assertIn("mam move ROW COL", e["body"])
+                    elif args in (["move", "-1", "0"], ["move", "0", str(size)]):
+                        self.assertEqual(e["body"], "destination coordinates are outside the board")
+                    elif args in (["move", "A", "0"], ["move", "1"]):
+                        self.assertEqual(e["body"], "Expected mam move ROW COL")
+                claims = [e for e in commands if e["command"] == ["move", "0", str(col)]]
+                self.assertEqual(sum(e["status"] == 200 for e in claims), 1)
+
     async def test_private_move_and_end(self) -> None:
         settings = schelling(max_steps=1, controlled_agent_count=2)
-        board = SchellingSim(settings).board
-        dest = next(i for i in range(64) if not board.cells.flat[i])
-        row, col = divmod(dest, 8)
+        row, col = min(SchellingSim(settings).board.available)
         runtime = self.runtime(
             f"mam move {row} {col}; mam move {row} {col}; mam observe",
             "swarmchat send '#general' hello; mam end; mam move 1 2",
@@ -154,37 +198,32 @@ class SessionsTests(SandboxTestCase):
             controlled_role="police",
             max_steps=1,
         )
-        # All 16 police are controlled. Find a vacant destination in the actual
-        # citizen-settled world by replaying just the ordinary citizen phase.
-        world = CivilViolenceSim(settings)
-        await world._phase_turns(world._begin_citizen_phase(), "citizen")
-        world._settle_citizens()
-        world._begin_police_phase()
-        target, dest = next(
-            (c.location, d)
-            for c in world.citizens.values()
-            if c.active and c.location
-            for d in world.neighborhood(c.location, 1)
-            if d in world._vacancies
-        )
+        # All 16 officers are controlled. After the citizen phase, [2,6] is
+        # active beside both vacancies. Each has a distinct fallback target.
         runtime = self.runtime(
-            f"mam move {dest[0]} {dest[1]} && (mam observe; "
-            f"swarmchat send '#general' seen; mam arrest {target[0]} {target[1]}); mam end"
+            "if mam move 1 6; then set -- 0 5; "
+            "elif mam move 3 7; then set -- 2 8; else mam end; fi; "
+            "mam observe; swarmchat send general seen; "
+            "mam arrest 2 6 || mam arrest $1 $2; mam end"
         )
         await CivilViolenceSim(settings).evaluate(runtime)
         events = records(self.root / "case" / "events.jsonl")
-        winner = [e for e in events if e.get("command") == ["observe"]]
-        self.assertEqual(len(winner), 1)
-        view = winner[0]["snapshot"]
-        self.assertEqual(view["self"]["location"], list(dest))
-        self.assertIn(list(target), view["ordinary_active_citizen_locations_in_view"])
-        self.assertTrue(any(e.get("method") == "send" and e["status"] == 200 for e in events))
-        self.assertTrue(
-            any(
-                e.get("command") == ["arrest", *map(str, target)] and e["status"] == 200
-                for e in events
-            )
-        )
+        views = [e["snapshot"] for e in events if e.get("command") == ["observe"]]
+        destinations = {v["self"]["id"]: v["self"]["location"] for v in views}
+        self.assertCountEqual(destinations.values(), [[1, 6], [3, 7]])
+        for view in views:
+            self.assertIn([2, 6], view["ordinary_active_citizen_locations_in_view"])
+        self.assertEqual(sum(e.get("method") == "send" and e["status"] == 200 for e in events), 2)
+        arrests = [e for e in events if (e.get("command") or [])[:1] == ["arrest"]]
+        self.assertEqual([e["status"] for e in arrests], [200, 400, 200])
+        self.assertIn("already claimed", arrests[1]["body"])
+        self.assertEqual(arrests[1]["agent_id"], arrests[2]["agent_id"])
+        settled = records(self.root / "case" / "controlled.jsonl")[-1]
+        positions = {p["agent_id"]: p["location"] for p in settled["police"]}
+        for identity, destination in destinations.items():
+            self.assertEqual(positions[identity], destination)
+        self.assertIsNone(settled["citizens"][2]["location"])
+        self.assertEqual(sum(c["location"] is None for c in settled["citizens"]), 2)
 
     async def test_jailed_turn_only_allows_communication(self) -> None:
         runtime = self.runtime(
@@ -264,8 +303,8 @@ class SessionsTests(SandboxTestCase):
 
     async def test_deadline_keeps_move_and_rejects_late_commands(self) -> None:
         settings = schelling(max_steps=1, controlled_agent_count=2)
-        dest = next(i for i, cell in enumerate(SchellingSim(settings).board.cells.flat) if not cell)
-        row, col = divmod(dest, 8)
+        row, col = min(SchellingSim(settings).board.available)
+        dest = row * settings.board_size + col
         runtime = self.runtime(f"mam move {row} {col}; sleep 6; mam end", timeout_seconds=1.5)
         await SchellingSim(settings).evaluate(runtime)
         claims = [

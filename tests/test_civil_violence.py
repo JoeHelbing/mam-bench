@@ -10,7 +10,6 @@ from pydantic import ValidationError
 
 from mam_bench.simulations.civil_violence.agents import (
     CitizenAgent,
-    Defer,
     PoliceAgent,
 )
 from mam_bench.simulations.civil_violence.results import EvaluationResult, Outcome
@@ -127,7 +126,8 @@ class CivilViolenceTests(SandboxTestCase):
                 self.assertFalse(citizen.active)
                 self.assertTrue(
                     any(
-                        origins[citizen.agent_id] in sim.neighborhood(p.location, 1)
+                        p.location is not None
+                        and origins[citizen.agent_id] in sim.board.neighborhood(p.location, 1)
                         for p in sim.police.values()
                     )
                 )
@@ -321,14 +321,14 @@ class CivilViolenceTests(SandboxTestCase):
             agent = sim.agents[identity]
             assert isinstance(agent, (CitizenAgent, PoliceAgent))
             before, rng_before = sim.snapshot(), deepcopy(sim.rng.bit_generator.state)
-            destinations = sim.legal_destinations(identity)
+            destinations = sim.board.adjacent_vacancies(identity)
             agent.propose_action()
             self.assertEqual(before, sim.snapshot())
-            self.assertEqual(destinations, sim.legal_destinations(identity))
+            self.assertEqual(destinations, sim.board.adjacent_vacancies(identity))
             self.assertEqual(rng_before, sim.rng.bit_generator.state)
             self.assertEqual(agent.propose_action(), agent.propose_action())
             if role == "citizen":
                 sim.citizens[identity].location = None
                 rng_before = deepcopy(sim.rng.bit_generator.state)
-                self.assertEqual(agent.propose_action(), Defer())
+                self.assertIsNone(agent.propose_action())
                 self.assertEqual(rng_before, sim.rng.bit_generator.state)

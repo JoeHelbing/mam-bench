@@ -37,17 +37,17 @@ class SchellingTests(SandboxTestCase):
             for same in range(total + 1):
                 share = same / total
                 for tolerance in (share, float(np.nextafter(share, 1.0))):
-                    board = SchellingSim(schelling(tolerance=tolerance)).board
-                    board.cells.fill(0)
-                    board.cells.flat[27] = 1
-                    board.cells.flat[neighbors[:same]] = 1
-                    board.cells.flat[neighbors[same:total]] = 2
+                    metrics = SchellingSim(schelling(tolerance=tolerance)).metrics
+                    metrics.cells.fill(0)
+                    metrics.cells.flat[27] = 1
+                    metrics.cells.flat[neighbors[:same]] = 1
+                    metrics.cells.flat[neighbors[same:total]] = 2
                     with self.subTest(total=total, same=same, tolerance=tolerance):
-                        self.assertEqual(bool(board.satisfaction().flat[27]), share >= tolerance)
-        board = SchellingSim(schelling(tolerance=1.0)).board
-        board.cells.fill(0)
-        board.cells.flat[27] = 1
-        self.assertEqual(int(board.satisfaction().sum()), 1)
+                        self.assertEqual(bool(metrics.satisfaction().flat[27]), share >= tolerance)
+        metrics = SchellingSim(schelling(tolerance=1.0)).metrics
+        metrics.cells.fill(0)
+        metrics.cells.flat[27] = 1
+        self.assertEqual(int(metrics.satisfaction().sum()), 1)
 
     async def test_high_tolerance_and_settled_world_keeps_stepping(self) -> None:
         sim = SchellingSim(schelling(tolerance=0.999999999))
@@ -55,10 +55,10 @@ class SchellingTests(SandboxTestCase):
         self.assertEqual(sim.steps, 1)
         # Everyone is satisfied at tolerance zero: the step still counts and nothing moves.
         settled = SchellingSim(schelling(tolerance=0.0))
-        before = settled.board.locations.tolist()
+        before = settled.metrics.locations.tolist()
         await settled.step()
         self.assertEqual(settled.steps, 1)
-        self.assertEqual(settled.board.locations.tolist(), before)
+        self.assertEqual(settled.metrics.locations.tolist(), before)
 
     async def test_ordinary_trajectory_matches_independent_fraction_oracle(self) -> None:
         for radius in (1, 2, 3):
@@ -66,8 +66,8 @@ class SchellingTests(SandboxTestCase):
             sim = SchellingSim(settings)
             while sim.steps < settings.max_steps:
                 before = sim.snapshot()
-                cells: list[int] = sim.board.cells.ravel().tolist()
-                positions: list[int] = sim.board.locations.tolist()
+                cells: list[int] = sim.metrics.cells.ravel().tolist()
+                positions: list[int] = sim.metrics.locations.tolist()
                 expected = positions.copy()
                 available = {i for i, kind in enumerate(cells) if kind == 0}
                 selected = settings.controlled_agent_ids
@@ -104,7 +104,7 @@ class SchellingTests(SandboxTestCase):
                             available.remove(destination)
                             break
                 await sim.step()
-                self.assertEqual(sim.board.locations.tolist(), expected)
+                self.assertEqual(sim.metrics.locations.tolist(), expected)
                 self.assertEqual(len(set(expected)), settings.agent_count)
                 self.assertEqual(before["agent_locations"], positions)
 

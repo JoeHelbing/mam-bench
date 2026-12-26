@@ -93,6 +93,15 @@ One citizen participation phase followed by one police intervention phase,
 after which ordinary-citizen participation and revolution are measured.
 _Avoid_: globally simultaneous round
 
+**Board**:
+The square grid shared by the agents in one world. Rows and columns wrap at
+the edges. Each cell can hold one agent, and jailed citizens are off the Board.
+
+**Move Reservation**:
+An exclusive claim on a cell that was vacant when the phase opened. Until
+settlement, only the mover observes the new position and the original cell
+remains unavailable.
+
 **Arrest Reservation**:
 An exclusive claim by a police officer on one eligible active citizen for
 arrest at the end of the police phase. A reservation is not an immediate arrest.

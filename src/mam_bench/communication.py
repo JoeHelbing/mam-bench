@@ -4,17 +4,19 @@ import asyncio
 import base64
 import io
 import json
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from swarmchat import api
+from swarmchat import api, cli
 from swarmchat.store import Error, Store
 
 
 class WorldChat:
     def __init__(self, directory: Path, identities: tuple[int, ...]) -> None:
+        self.pages: dict[str, dict[tuple[str, int], dict]] = {}
         self.pending: dict[str, set[tuple[str, int]]] = {}
         self.store = Store(str(directory / "chat"), {"max_attachment": 4 << 20, "quota": 64 << 20})
         try:
@@ -41,25 +43,20 @@ class WorldChat:
         self.pending.setdefault(me, set()).update((channel, seq) for seq in seqs)
         return len(seqs)
 
-    def delivered(self, identity: int, outputs: Iterable[str]) -> None:
-        """Commit CLI receipts only for posts present in this agent's model input."""
+    @contextmanager
+    def delivery(self, identity: int, outputs: Iterable[str]) -> Generator[None]:
+        """Match the version returned to the CLI. A failed request confirms nothing."""
         me = str(identity)
+        pages = self.pages.pop(me, {})
         pending = self.pending.pop(me, set())
-        if not pending:
-            return
-        results = list(outputs)
         shown: dict[str, list[int]] = {}
-        for channel, seq in pending:
-            key = f"{channel}:{seq}"
-            try:
-                _, post = self.store.message(me, key)
-            except Error:
-                continue  # Deleted or no longer a member.
-            text = post.get("text", "")
-            formatted = text.replace("\n", "\n    ")
-            quoted = json.dumps(text, ensure_ascii=False)
-            if any(key in out and (formatted in out or quoted in out) for out in results):
-                shown.setdefault(channel, []).append(seq)
+        if pending:
+            results = list(outputs)
+            for channel, seq in pending:
+                post = pages.get((channel, seq))
+                if post and any(_visible(post, out) for out in results):
+                    shown.setdefault(channel, []).append(seq)
+        yield
         if shown:
             api.mark_read(self.store, me, {"shown": shown})
 
@@ -116,6 +113,11 @@ class WorldChat:
                 result = api.METHODS[method](store, me, params)
             else:
                 raise Error(403, "Unknown user method")
+            if method in ("read", "wait"):
+                page = self.pages.setdefault(me, {})
+                for post in result["messages"]:
+                    if post["from"] != me:
+                        page[post["chat"], post["seq"]] = post
             return {"status": 200, "body": json.dumps(result)}
         except Error as exc:
             return {"status": exc.status, "body": json.dumps({"error": str(exc)})}
@@ -125,3 +127,13 @@ class WorldChat:
     def unread(self, identity: int) -> int:
         me = str(identity)
         return sum(self.store.unread(me, chat) for chat in self.store.my_chats(me))
+
+
+def _visible(post: dict, output: str) -> bool:
+    # Match the CLI's actual rendering, ignoring the guest's local time zone.
+    if post["id"] not in output:
+        return False
+    if cli.json_line(post) in output:
+        return True
+    key, _, content = cli.message_line(cli.tidy(post)).split("  ", 2)
+    return any(line.partition("  ")[2].startswith(content) for line in output.split(key + "  ")[1:])

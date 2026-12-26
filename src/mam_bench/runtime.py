@@ -1,6 +1,7 @@
 """Native SDK transports for Freehand. Credentials never enter the agent sandbox."""
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -60,6 +61,21 @@ class OpenRouterSettings(BaseSettings):
 
     base_url: str = "https://openrouter.ai/api/v1"
     api_key: SecretStr = Field(min_length=1)
+
+
+def tool_outputs(body: dict[str, Any]) -> Iterator[str]:
+    """Only the most recent batch of Bash results, in the selected provider's format."""
+    for item in reversed(body.get("messages") or body.get("input") or []):
+        if item.get("role") == "assistant" or item.get("type") == "function_call":
+            break
+        if item.get("role") == "tool":
+            yield item["content"]
+        elif item.get("type") == "function_call_output":
+            yield item["output"]
+        elif isinstance(item.get("content"), list):
+            for block in item["content"]:
+                if block.get("type") == "tool_result":
+                    yield block["content"]
 
 
 class Model:

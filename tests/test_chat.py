@@ -24,6 +24,31 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("hello", str(await call(3, "read", search="hello")))
         self.assertNotEqual((await chat.request(1, "add_user", b"{}"))["status"], 200)
 
+    async def test_read_confirms_the_displayed_version_only_after_model_success(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        chat = WorldChat(Path(directory), (1, 2))
+        self.addCleanup(chat.store.close)
+
+        async def call(me: int, name: str, **params: object) -> dict:
+            result = await chat.request(me, name, json.dumps(params).encode())
+            self.assertEqual(result["status"], 200, result)
+            return json.loads(result["body"])
+
+        await call(1, "send", chat="#general", text="first")
+        for failed in (True, False):
+            post = (await call(2, "read", peek=True))["messages"][0]
+            await call(2, "mark_read", shown={post["chat"]: [post["seq"]]})
+            output = json.dumps(post)
+            if failed:
+                with self.assertRaises(TimeoutError), chat.delivery(2, [output]):
+                    raise TimeoutError
+                self.assertEqual(chat.unread(2), 1)
+            else:
+                await call(1, "edit", id=post["id"], text="revised")
+                with chat.delivery(2, [output]):
+                    self.assertEqual(chat.unread(2), 1)
+                self.assertEqual(chat.unread(2), 0)
+
     async def test_private_channel_thread_edit_and_binary_download(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
         chat = WorldChat(Path(directory), (1, 2, 3))

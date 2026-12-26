@@ -11,14 +11,20 @@ interprets replies. Async OpenAI and Anthropic clients send non-streaming
 requests on the host. Each request reserves its output allowance before
 concurrent work can spend it. The host retains provider credentials.
 
+Both simulations use the same [Board](../src/mam_bench/board.py) in each
+world. It owns placement, wrapped coordinates, occupancy, vacancy claims,
+private views and movement settlement. The shared player in
+[sessions.py](../src/mam_bench/sessions.py) parses `mam move ROW COL` and
+calls the Board directly. A rejected move leaves the agent free to retry.
+The Board size comes from the Test Case.
+
 For Schelling, [simulation.py](../src/mam_bench/simulations/schelling/simulation.py)
-constructs two distinct worlds through the same constructor, executes its single
-step loop for each, and writes initial/completed states. Its
-[board](../src/mam_bench/simulations/schelling/board.py) owns spatial state and
-measurements. Persistent [agents](../src/mam_bench/simulations/schelling/agents.py)
-choose actions; the simulation validates/reserves and settles them. Its
-[result](../src/mam_bench/simulations/schelling/results.py) calculates the signed
-time-mean score.
+runs each world for the full horizon. Its
+[agents](../src/mam_bench/simulations/schelling/agents.py) choose actions.
+After settlement, [metrics.py](../src/mam_bench/simulations/schelling/metrics.py)
+projects the settled locations onto the type grid for satisfaction and homophily.
+The [result](../src/mam_bench/simulations/schelling/results.py) calculates the
+signed time-mean score.
 
 For Civil Violence,
 [simulation.py](../src/mam_bench/simulations/civil_violence/simulation.py) follows the
@@ -34,8 +40,8 @@ signed time-mean participation score through the `score` property.
 
 Both use [sessions.py](../src/mam_bench/sessions.py) for individual model turns,
 private history/workspaces, and communication. Instructions carry identity, goal,
-and standing rules; user inputs contain changing JSON observations. Each
-simulation owns legality and settlement. [scheduling.py](../src/mam_bench/scheduling.py)
+and standing rules; user inputs contain changing JSON observations. The simulations
+own ordinary decision policies, role actions and scores. [scheduling.py](../src/mam_bench/scheduling.py)
 shares cohort ordering, concurrent admission, failure cleanup, and
 addressed random streams. [artifacts.py](../src/mam_bench/artifacts.py) writes supplied
 simulation records. The runner retains case
@@ -50,5 +56,7 @@ against a per-world store. Only user operations are available. A separate
 reader keeps servicing scripts during inference and cancels pending waits on
 end or expiry. The private sandbox persists across turns. Chat, observations
 and command results are recorded independently of Freehand transcript edits.
+The guest publishes each complete observation file in host reply order before
+returning the corresponding command result.
 
 See [artifacts and failures](artifacts-and-failures.md) for the research record.

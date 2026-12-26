@@ -110,6 +110,7 @@ a turn. There is no shared filesystem.
 
 | Command | Effect |
 | --- | --- |
+| `mam --help` | Show the shared commands and your role's commands. |
 | `mam observe` | Refresh the local view in `observation.json`. Python can use `from observe import observe`. |
 | `mam move ROW COL` | Claim one vacancy irrevocably. Only the mover sees the new local view until settlement. |
 | `mam activity active` or `mam activity inactive` | A free citizen chooses once, before or after moving. |

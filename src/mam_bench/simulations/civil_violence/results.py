@@ -4,26 +4,21 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, computed_field
 
+from mam_bench.board import Occupant
 from mam_bench.simulations import time_mean
 
 from .settings import CivilViolenceSettings
 
-type Coordinate = tuple[int, int]
-
 
 @dataclass
-class Citizen:
-    agent_id: int
-    location: Coordinate | None
+class Citizen(Occupant):
     private_preference: float
     active: bool = False
     jail_remaining: int = 0
 
 
-@dataclass
-class Police:
-    agent_id: int
-    location: Coordinate
+class Police(Occupant):
+    pass
 
 
 class Outcome(BaseModel):

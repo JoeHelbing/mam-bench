@@ -48,23 +48,28 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
                 await channel.prepare({"location": [0, 1]})
                 await channel.send(
                     {
-                        "command": "mam move 2 3 && "
+                        # Keep an earlier reader open while overlapping two commands.
+                        "command": "exec 3<observation.json; mam observe & mam move 2 3 & wait; "
+                        "cat <&3; echo; "
                         "python -c 'from observe import observe;print(observe())'",
                         "timeout": 3,
                         "transcript": "{}",
                     }
                 )
-                frame = await channel.read()
-                self.assertEqual(frame["method"], "mam")
-                await channel.send(
-                    {
-                        "id": frame["id"],
-                        "body": "ok",
-                        "status": 200,
-                        "snapshot": {"location": [2, 3]},
-                    }
-                )
-                self.assertIn("[2, 3]", (await channel.read())["output"])
+                frames = [await channel.read(), await channel.read()]
+                for frame, location in zip(frames, ([1, 2], [2, 3]), strict=True):
+                    self.assertEqual(frame["method"], "mam")
+                    await channel.send(
+                        {
+                            "id": frame["id"],
+                            "body": "ok",
+                            "status": 200,
+                            "snapshot": {"location": location},
+                        }
+                    )
+                output = (await channel.read())["output"]
+                self.assertIn("[0, 1]", output)
+                self.assertIn("[2, 3]", output)
             finally:
                 proc.stdin.close()
                 await asyncio.wait_for(proc.wait(), 5)

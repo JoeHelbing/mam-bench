@@ -3,9 +3,9 @@
 import asyncio
 import base64
 import json
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, nullcontext
 from contextvars import copy_context
 from time import monotonic, time
 from typing import Any, Protocol
@@ -13,18 +13,29 @@ from typing import Any, Protocol
 from freehand.runtime.agent import Agent, Cancelled
 from modal import Sandbox
 
+from mam_bench.board import Board, Coordinate
 from mam_bench.communication import WorldChat
-from mam_bench.runtime import CaseRuntime
+from mam_bench.runtime import CaseRuntime, tool_outputs
 from mam_bench.sandboxes import Channel, connect, new_workspace, terminate
 from mam_bench.telemetry import current_meter
 
-DESTINATION_TAKEN = "destination is occupied or already claimed this step; choose another"
-TARGET_CLAIMED = "target was already claimed by another officer this step; choose another"
+USAGE = "mam observe | mam move ROW COL | mam time | mam end"
+
+
+def coordinates(args: list[str]) -> Coordinate:
+    if len(args) == 3:
+        try:
+            return int(args[1]), int(args[2])
+        except ValueError:
+            pass
+    raise ValueError(f"Expected mam {args[0]} ROW COL")
+
 
 INSTRUCTIONS = """
 Use Bash in your private persistent workspace. mam observe prints your current
 view, also in observation.json and available via 'from observe import observe'.
-mam move ROW COL commits one move. A rejection leaves that choice open.
+mam --help lists your commands. mam move ROW COL commits one move.
+A rejection leaves that choice open.
 Accepted actions refresh your view in the file and Python helper.
 Only you see your new position until settlement. You can continue working.
 message_board.unread_count_at_turn_start counts unread posts from others
@@ -42,27 +53,22 @@ You may edit prior history in transcript.json (items); the host retains a record
 """
 
 
-def tool_outputs(body: dict[str, Any]) -> Iterator[str]:
-    """Only the most recent batch of Bash results, in the selected provider's format."""
-    for item in reversed(body.get("messages") or body.get("input") or []):
-        if item.get("role") == "assistant" or item.get("type") == "function_call":
-            break
-        if item.get("role") == "tool":
-            yield item["content"]
-        elif item.get("type") == "function_call_output":
-            yield item["output"]
-        elif isinstance(item.get("content"), list):
-            for block in item["content"]:
-                if block.get("type") == "tool_result":
-                    yield block["content"]
-
-
 class Player(Protocol):
     agent_id: int
+    board: Board
+    usage: str = USAGE
 
     def instructions(self) -> str: ...
     def observation(self) -> dict[str, object]: ...
-    def command(self, args: list[str]) -> None: ...
+
+    def command(self, args: list[str]) -> None:
+        if args[:1] == ["move"]:
+            self.board.move(self.agent_id, coordinates(args))
+        else:
+            self.role_command(args)
+
+    def role_command(self, args: list[str]) -> None:
+        raise ValueError(self.usage)
 
 
 class Session(Agent):
@@ -153,10 +159,14 @@ class Session(Agent):
         model = self.runtime.model
         body = model.body(self._summary_request or self)
         self.record("request", body=body)
-        if not self._summary_request:
-            self.chat.delivered(self.player.agent_id, tool_outputs(body))
+        delivery = (
+            nullcontext()
+            if self._summary_request
+            else self.chat.delivery(self.player.agent_id, tool_outputs(body))
+        )
         start = monotonic()
-        result = await model.request(body)
+        with delivery:
+            result = await model.request(body)
         result["_latency_s"] = monotonic() - start
         self.record("response", body=result)
         if meter := current_meter.get():
@@ -186,6 +196,8 @@ class Session(Agent):
                 if args == ["end"]:
                     self.closing_output = frame.get("closing_output", "")
                     self.ended = True
+                elif args == ["--help"]:
+                    answer["body"] = self.player.usage
                 elif args == ["time"]:
                     answer["body"] = str(round(self.remaining(), 3))
                 else:

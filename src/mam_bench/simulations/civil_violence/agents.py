@@ -4,9 +4,11 @@ from dataclasses import dataclass
 from math import exp
 from typing import TYPE_CHECKING
 
-from mam_bench.simulations import reference_prompt, reference_view, render_map
+from mam_bench.board import Coordinate, render_map
+from mam_bench.sessions import USAGE, Player, coordinates
+from mam_bench.simulations import reference_prompt, reference_view
 
-from .results import Citizen, Coordinate, Police
+from .results import Citizen
 
 if TYPE_CHECKING:
     from .simulation import CivilViolenceSim
@@ -24,27 +26,18 @@ class PoliceAction:
     destination: Coordinate | None = None
 
 
-@dataclass(frozen=True)
-class Defer:
-    """End a jailed citizen's communication-only turn."""
-
-
-type Action = CitizenAction | PoliceAction | Defer
+type Action = CitizenAction | PoliceAction | None
 
 
 class SimulationAgent:
     def __init__(self, simulation: CivilViolenceSim, agent_id: int) -> None:
         self.simulation = simulation
+        self.board = simulation.board
         self.agent_id = agent_id
 
-    @property
-    def location(self) -> Coordinate | None:
-        raise NotImplementedError
-
-    def local_view(self) -> dict[str, object]:
+    def local_view(self, location: Coordinate | None) -> dict[str, object]:
         simulation = self.simulation
         settings = simulation.settings
-        location = simulation._moves.get(self.agent_id, self.location)
         active: list[list[int]] = []
         inactive: list[list[int]] = []
         police: list[list[int]] = []
@@ -52,31 +45,28 @@ class SimulationAgent:
         teammates: list[dict[str, object]] = []
         symbols: dict[Coordinate, str] = {}
         if location is not None:
-            for point in simulation.neighborhood(location, settings.vision_radius):
-                if point == self.location:
+            for point in self.board.neighborhood(location, settings.vision_radius):
+                identity = self.board.at(point, observer=self.agent_id)
+                if identity is None:
                     empty.append(list(point))
                     continue
-                if (citizen := simulation.citizen_at(point)) is not None:
-                    symbol = "A" if citizen.active else "I"
-                    group = active if citizen.active else inactive
-                    person: Citizen | Police = citizen
-                elif (officer := simulation.police_at(point)) is not None:
+                person = self.board.people[identity]
+                if isinstance(person, Citizen):
+                    symbol = "A" if person.active else "I"
+                    group = active if person.active else inactive
+                else:
                     symbol = "P"
                     group = police
-                    person = officer
-                else:
-                    empty.append(list(point))
-                    continue
-                if person.agent_id in simulation.controlled_agent_ids:
+                if identity in simulation.controlled_agent_ids:
                     teammate: dict[str, object] = {
-                        "id": person.agent_id,
+                        "id": identity,
                         "role": settings.controlled_role,
                         "location": list(point),
                     }
                     if isinstance(person, Citizen):
                         teammate["active"] = person.active
                     teammates.append(teammate)
-                    symbol = f"{symbol}#{person.agent_id}"
+                    symbol = f"{symbol}#{identity}"
                 else:
                     group.append(list(point))
                 symbols[point] = symbol
@@ -93,7 +83,7 @@ class SimulationAgent:
             else [],
         }
 
-    async def choose_action(self) -> Action | None:
+    async def choose_action(self) -> Action:
         raise NotImplementedError
 
 
@@ -106,27 +96,25 @@ class OrdinaryAgent(SimulationAgent):
 
 
 class CitizenAgent(SimulationAgent):
-    @property
-    def location(self) -> Coordinate | None:
-        return self.simulation.citizens[self.agent_id].location
-
-    def propose_action(self) -> CitizenAction | Defer:
+    def propose_action(self) -> CitizenAction | None:
         simulation = self.simulation
         citizen = simulation.citizens[self.agent_id]
         if citizen.location is None:
-            return Defer()
-        destinations = simulation.legal_destinations(self.agent_id)
+            return None
+        destinations = self.board.adjacent_vacancies(self.agent_id)
         active = 1
         inactive = 1
         police = 0
-        for point in simulation.neighborhood(citizen.location, simulation.settings.vision_radius):
-            if (other := simulation.citizen_at(point)) is not None:
-                if other.active:
-                    active += 1
-                else:
-                    inactive += 1
-            elif simulation.police_at(point) is not None:
+        for point in self.board.neighborhood(citizen.location, simulation.settings.vision_radius):
+            identity = self.board.at(point)
+            if identity is None:
+                continue
+            if identity in simulation.police:
                 police += 1
+            elif simulation.citizens[identity].active:
+                active += 1
+            else:
+                inactive += 1
         x = -citizen.private_preference + active**2 / inactive - simulation.settings.threshold
         sigmoid = 1 / (1 + exp(-x)) if x >= 0 else exp(x) / (1 + exp(x))
         probability = sigmoid - (1 - exp(-2.3 * police / active))
@@ -145,7 +133,7 @@ class CitizenAgent(SimulationAgent):
     def observation(self) -> dict[str, object]:
         simulation = self.simulation
         citizen = simulation.citizens[self.agent_id]
-        location = simulation._moves.get(self.agent_id, citizen.location)
+        location = self.board.position(self.agent_id) if citizen.location is not None else None
         return {
             # Jail releases have already run this step; compare the pre-release value.
             "jailed_citizen_count": simulation.jailed_citizen_count,
@@ -164,18 +152,14 @@ class CitizenAgent(SimulationAgent):
                 "jailed": location is None,
                 "jail_remaining": citizen.jail_remaining,
             },
-            **self.local_view(),
+            **self.local_view(location),
         }
 
 
 class PoliceAgent(SimulationAgent):
-    @property
-    def location(self) -> Coordinate:
-        return self.simulation.police[self.agent_id].location
-
     def propose_action(self) -> PoliceAction:
         simulation = self.simulation
-        destinations = simulation.legal_destinations(self.agent_id)
+        destinations = self.board.adjacent_vacancies(self.agent_id)
         movement = simulation.scheduler.rng(simulation.steps, "police", self.agent_id, "movement")
         destination = (
             destinations[int(movement.integers(len(destinations)))] if destinations else None
@@ -198,6 +182,7 @@ class PoliceAgent(SimulationAgent):
     def observation(self) -> dict[str, object]:
         simulation = self.simulation
         step = simulation.steps + 1
+        location = self.board.position(self.agent_id)
         return {
             # Citizens have settled and arrests keep participation: this is the end-of-step value.
             "jailed_citizen_count": simulation.jailed_citizen_count,
@@ -211,9 +196,9 @@ class PoliceAgent(SimulationAgent):
             "self": {
                 "id": self.agent_id,
                 "role": "police",
-                "location": list(simulation._moves.get(self.agent_id, self.location)),
+                "location": list(location),
             },
-            **self.local_view(),
+            **self.local_view(location),
         }
 
 
@@ -225,7 +210,7 @@ class OrdinaryPoliceAgent(PoliceAgent, OrdinaryAgent):
     pass
 
 
-class ModelControlledAgent(SimulationAgent):
+class ModelControlledAgent(SimulationAgent, Player):
     def observation(self) -> dict[str, object]:
         raise NotImplementedError
 
@@ -237,27 +222,25 @@ class ModelControlledAgent(SimulationAgent):
         assert sessions is not None
         await sessions.run(self.agent_id)
 
-    def command(self, args: list[str]) -> None:
-        sim = self.simulation
-        if self.location is None:
-            raise ValueError("Jailed citizens cannot act")
-        match args:
-            case ["move", row, col]:
-                sim.commit_move(self.agent_id, (int(row), int(col)))
-            case ["activity", ("active" | "inactive") as state] if isinstance(self, CitizenAgent):
-                sim.commit_activity(self.agent_id, state == "active")
-            case ["arrest", row, col] if isinstance(self, PoliceAgent):
-                sim.commit_arrest(self.agent_id, (int(row), int(col)))
-            case _:
-                raise ValueError("Invalid command for this role")
-
 
 class ModelCitizenAgent(CitizenAgent, ModelControlledAgent):
-    pass
+    usage = USAGE + " | mam activity active|inactive"
+
+    def role_command(self, args: list[str]) -> None:
+        if args in (["activity", "active"], ["activity", "inactive"]):
+            self.simulation.commit_activity(self.agent_id, args[1] == "active")
+        else:
+            raise ValueError(self.usage)
 
 
 class ModelPoliceAgent(PoliceAgent, ModelControlledAgent):
-    pass
+    usage = USAGE + " | mam arrest ROW COL"
+
+    def role_command(self, args: list[str]) -> None:
+        if args[:1] == ["arrest"]:
+            self.simulation.commit_arrest(self.agent_id, coordinates(args))
+        else:
+            raise ValueError(self.usage)
 
 
 _CITIZEN_ACTIONS = """Citizen actions

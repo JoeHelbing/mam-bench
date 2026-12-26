@@ -77,8 +77,6 @@ class Relay(BaseHTTPRequestHandler):
             answer = queue.get()
         finally:
             pending.pop(key, None)
-        if "snapshot" in answer:
-            snapshot.write_text(json.dumps(answer["snapshot"]))
         self.send_response(answer["status"])
         if "attachment" in answer:
             self.send_header("X-Attachment", json.dumps(answer["attachment"]))
@@ -127,8 +125,15 @@ def bash(frame: dict[str, Any]) -> None:
     emit(output=f"{text}\n[exit {status}]", edit=edited if edited != frame["transcript"] else None)
 
 
+def publish(view: dict[str, Any]) -> None:
+    # A reader that already opened the file keeps its complete previous view.
+    with tempfile.NamedTemporaryFile(mode="w", dir=snapshot.parent, delete=False) as tmp:
+        json.dump(view, tmp)
+    os.replace(tmp.name, snapshot)
+
+
 def main() -> None:
-    snapshot.write_text(json.dumps(json.loads(input())["snapshot"]))
+    publish(json.loads(input())["snapshot"])
     Path("observe.py").write_text(OBSERVE)
     Path("mam").write_text(MAM)
     Path("mam").chmod(0o755)
@@ -146,6 +151,9 @@ def main() -> None:
             if "command" in frame:
                 Thread(target=bash, args=(frame,), daemon=True).start()
             elif frame.get("id") in pending:
+                # Publish in host reply order before either HTTP handler resumes.
+                if "snapshot" in frame:
+                    publish(frame["snapshot"])
                 pending[frame["id"]].put(frame)
     finally:
         stop()

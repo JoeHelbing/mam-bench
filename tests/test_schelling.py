@@ -155,7 +155,7 @@ class SchellingTests(SandboxTestCase):
                 *,
                 reference_path: Path = Path(directory) / "case" / "ordinary.jsonl",
             ) -> ModelResponse:
-                identity = int(cast(str, info.instructions).split("Identity: ")[1].split(";")[0])
+                identity = cast(dict[str, int], observation(messages)["self"])["id"]
                 step = cast(int, observation(messages)["step"])
                 states = records(reference_path)
                 before = states[min(step - 1, len(states) - 1)]
@@ -284,7 +284,7 @@ class SchellingTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal active, maximum
-            identity = cast(str, info.instructions).split("Identity: ")[1].split(";")[0]
+            identity = str(cast(dict[str, int], observation(messages)["self"])["id"])
             calls[identity] = calls.get(identity, 0) + 1
             slot = order.index(identity)
             active += 1
@@ -381,38 +381,37 @@ class SchellingTests(SandboxTestCase):
             assert isinstance(first, ModelControlledAgent)
             view = first.observation()
             self.assertEqual(view["step"], 1)
-            self.assertEqual(view["location"], [2, 0])
+            self.assertEqual(view["self"], {"id": 0, "type": "A", "location": [2, 0]})
             self.assertEqual(
-                view["A_agents"],
+                view["ordinary_A_locations_in_view"],
                 [[0, 6], [0, 0], [1, 6], [1, 2], [2, 6], [3, 0], [3, 2], [4, 7], [4, 0]],
             )
             self.assertEqual(
-                view["B_agents"], [[0, 7], [0, 1], [1, 0], [1, 1], [2, 1], [2, 2], [3, 6], [4, 1]]
+                view["ordinary_B_locations_in_view"],
+                [[0, 7], [0, 1], [1, 0], [1, 1], [2, 1], [2, 2], [3, 6], [4, 1]],
             )
             self.assertEqual(
-                view["empty_locations"], [[0, 2], [1, 7], [2, 7], [3, 7], [3, 1], [4, 6], [4, 2]]
+                view["empty_locations_in_view"],
+                [[0, 2], [1, 7], [2, 7], [3, 7], [3, 1], [4, 6], [4, 2]],
             )
-            self.assertEqual(
-                view["model_controlled_agents"], [{"id": 0, "type": "A", "location": [2, 0]}]
-            )
+            self.assertEqual(view["other_model_controlled_agents_in_view"], [])
             self.assertEqual(
                 view["rendered_map"],
                 [
-                    "      c6   c7   c0   c1   c2",
-                    "r0     A    B    A    B    .",
-                    "r1     A    .    B    B    A",
-                    "r2     A    .   A#0   B    B",
-                    "r3     B    .    A    .    A",
-                    "r4     .    A    A    B    .",
+                    "        c6    c7    c0    c1    c2",
+                    "r0       A     B     A     B     .",
+                    "r1       A     .     B     B     A",
+                    "r2       A     .     @     B     B",
+                    "r3       B     .     A     .     A",
+                    "r4       .     A     A     B     .",
                 ],
             )
             self.assertNotIn("neighborhood", view)
             other = sim.agents[1]
             assert isinstance(other, ModelControlledAgent)
             self.assertEqual(
-                other.observation()["model_controlled_agents"],
+                other.observation()["other_model_controlled_agents_in_view"],
                 [
-                    {"id": 1, "type": "A", "location": [3, 3]},
                     {"id": 24, "type": "B", "location": [3, 4]},
                 ],
             )
@@ -448,6 +447,10 @@ class SchellingTests(SandboxTestCase):
                 result = await SchellingSim(settings).evaluate(resources)
                 controlled = records(resources.writer.directory / "controlled.jsonl")
                 ref = result.reference.homophily
+                # The initial board has 57 same-type edges out of 118 scored pairs.
+                self.assertEqual(controlled[0]["homophily"], 57 / 118)
+                self.assertEqual(ref[0], 57 / 118)
+                self.assertEqual(seen[1]["current_homophily"], 0.483)
                 # A settled reference still runs every step; it just stops changing.
                 self.assertEqual(result.reference.steps, settings.max_steps)
                 self.assertEqual(len(ref), settings.max_steps + 1)
@@ -457,9 +460,12 @@ class SchellingTests(SandboxTestCase):
                 for step in range(1, settings.max_steps + 1):
                     view = seen[step]
                     # Both values describe the end of step - 1: the board the agent sees.
-                    self.assertEqual(view["current_homophily"], controlled[step - 1]["homophily"])
-                    self.assertEqual(view["reference_step_homophily"], ref[step - 1])
-                    self.assertEqual(view["reference_final_homophily"], ref[-1])
+                    self.assertEqual(
+                        view["current_homophily"],
+                        round(cast(float, controlled[step - 1]["homophily"]), 3),
+                    )
+                    self.assertEqual(view["reference_step_homophily"], round(ref[step - 1], 3))
+                    self.assertEqual(view["reference_final_homophily"], round(ref[-1], 3))
                     self.assertNotIn("reference_homophily", view)
                 instructions = seen_instructions[0]
                 self.assertNotIn("400", instructions)
@@ -490,13 +496,15 @@ class SchellingTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             view = observation(messages)
-            identity = cast(list[dict[str, int]], view["model_controlled_agents"])[0]["id"]
+            identity = cast(dict[str, int], view["self"])["id"]
             key = (identity, cast(int, view["step"]))
             tools.update(tool.name for tool in info.function_tools)
             if identity == poster and key not in unread and key[1] < 3:
-                unread[key] = view["unread_messages"]
+                unread[key] = cast(dict[str, int], view["message_board"])[
+                    "unread_count_at_turn_start"
+                ]
                 return ModelResponse(parts=[ToolCallPart("post_message", {"text": "hello"})])
-            unread[key] = view["unread_messages"]
+            unread[key] = cast(dict[str, int], view["message_board"])["unread_count_at_turn_start"]
             return ModelResponse(parts=[ToolCallPart("move", {"destination": None})])
 
         with tempfile.TemporaryDirectory() as directory:
@@ -531,7 +539,7 @@ class SchellingTests(SandboxTestCase):
 
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             view = observation(messages)
-            identity = cast(list[dict[str, int]], view["model_controlled_agents"])[0]["id"]
+            identity = cast(dict[str, int], view["self"])["id"]
             key = (identity, cast(int, view["step"]))
             requests[key] = requests.get(key, 0) + 1
             move = ToolCallPart("move", {"destination": None})
@@ -564,7 +572,7 @@ class SchellingTests(SandboxTestCase):
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal requests
             view = observation(messages)
-            identity = cast(list[dict[str, int]], view["model_controlled_agents"])[0]["id"]
+            identity = cast(dict[str, int], view["self"])["id"]
             if identity != poster:
                 return ModelResponse(parts=[ToolCallPart("move", {"destination": None})])
             requests += 1
@@ -607,12 +615,16 @@ class SchellingTests(SandboxTestCase):
         async def script(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             nonlocal requests
             view = observation(messages)
-            identity = cast(list[dict[str, int]], view["model_controlled_agents"])[0]["id"]
+            identity = cast(dict[str, int], view["self"])["id"]
             if identity != stubborn:
                 return ModelResponse(parts=[ToolCallPart("move", {"destination": None})])
             requests += 1
             # Four tries at an occupied square, more than the three failed calls a turn allows.
-            destination = cast(list[list[int]], view["A_agents"])[0] if requests <= 4 else None
+            destination = (
+                cast(list[list[int]], view["ordinary_A_locations_in_view"])[0]
+                if requests <= 4
+                else None
+            )
             return ModelResponse(parts=[ToolCallPart("move", {"destination": destination})])
 
         with tempfile.TemporaryDirectory() as directory:
@@ -628,14 +640,19 @@ class SchellingTests(SandboxTestCase):
             view = observation(messages)
             visible = sum(
                 len(cast(list[object], view[key]))
-                for key in ("A_agents", "B_agents", "empty_locations", "model_controlled_agents")
+                for key in (
+                    "ordinary_A_locations_in_view",
+                    "ordinary_B_locations_in_view",
+                    "empty_locations_in_view",
+                    "other_model_controlled_agents_in_view",
+                )
             )
-            self.assertEqual(visible, 25)  # Local 5x5 view includes the observing agent.
+            self.assertEqual(visible, 24)  # The observing agent has its own self record.
             self.assertIn("rendered_map", view)
             self.assertNotIn("neighborhood", view)
             self.assertNotIn("cell_types", view)
             self.assertIn("integration", info.instructions or "")
-            self.assertRegex(info.instructions or "", r"exterior type: [AB]\.")
+            self.assertRegex(info.instructions or "", r"Schelling agent \d+, type [AB],")
             self.assertNotIn("(1 = A, 2 = B)", info.instructions or "")
             return ModelResponse(parts=[ToolCallPart("move", {"destination": [-1, 0]})])
 

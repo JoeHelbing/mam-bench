@@ -216,9 +216,10 @@ async def stay(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
     names = {tool.name for tool in info.output_tools}
     if "act" in names:
         view = observation(messages)
-        if cast(dict[str, object], view["self"])["jailed"]:
+        person = cast(dict[str, object], view["self"])
+        if person.get("jailed"):
             part = ToolCallPart("defer", {})
-        elif "eligible_target_locations_if_staying" in view:
+        elif person["role"] == "police":
             part = ToolCallPart("act", {"destination": None, "target_location": None})
         else:
             part = ToolCallPart("act", {"active": False, "destination": None})

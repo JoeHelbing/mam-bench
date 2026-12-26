@@ -160,20 +160,24 @@ def exclude_summary_from_parent_span(request: ModelRequestContext) -> None:
 
 
 def coder_without_tool_result_clearing[DepsT]() -> CombinedCapability[DepsT]:
-    """Coder's tools and guidance without its bundled tool-result clearing.
+    """Keep Coder's tools without its engineering prompt or tool-result clearing.
 
     Harness 0.81 bundles ClearToolResults and a private threshold targeting it.
     Only session compaction may shorten history (test_tool_results_are_never_cleared).
-    Remove this workaround when Coder exposes a switch for clearing.
+    Coder's instructions argument appends to the default guidance. AgentSessions
+    supplies the simulation workspace instructions instead.
     """
     # Empty board reads can be productive polling while other agents are posting.
     coder = Coder[DepsT](sub_agents=False, repo_context=False, detect_loops=False)
     kept = [
         cap
         for cap in coder.capabilities
-        if not isinstance(cap, ClearToolResults)
+        if cap.id != "coder_instructions"
+        and not isinstance(cap, ClearToolResults)
         and not isinstance(getattr(cap, "capability", None), ClearToolResults)
     ]
-    if len(kept) != len(coder.capabilities) - 2:
-        raise RuntimeError("Revisit Coder's bundled tool-result clearing and threshold")
+    if len(kept) != len(coder.capabilities) - 3:
+        raise RuntimeError(
+            "Revisit Coder's bundled instructions, tool-result clearing and threshold"
+        )
     return CombinedCapability(kept)

@@ -1,6 +1,5 @@
 """Stable simulation agents; only their decision policy differs."""
 
-import json
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -11,7 +10,7 @@ from pydantic_ai import ModelRetry, RunContext, ToolOutput
 from pydantic_ai.capabilities import ProcessEventStream
 
 from mam_bench.sessions import Stopped, stream_responses
-from mam_bench.simulations import reference_prompt, reference_view
+from mam_bench.simulations import reference_prompt, reference_view, render_map, visible_axis
 
 if TYPE_CHECKING:
     from mam_bench.runtime import CaseRuntime
@@ -118,81 +117,77 @@ def _type_label(agent_type: int) -> str:
     return "A" if agent_type == 1 else "B"
 
 
-def _identity(ctx: RunContext[ModelControlledAgent]) -> str:
-    agent = ctx.deps
-    return (
-        f"Identity: {agent.agent_id}; exterior type: {_type_label(agent.agent_type)}. "
-        "Case rules and assigned goal: "
-        + agent.simulation.settings.model_dump_json(exclude={"seed"})
+def _instructions(agent: ModelControlledAgent) -> str:
+    settings = agent.simulation.settings
+    selected = settings.controlled_agent_count
+    increase = settings.objective == "segregation"
+    score = reference_prompt(
+        "homophily",
+        increase=increase,
+        steps=settings.max_steps,
+        selected=selected,
+        timing="at the end of the previous step",
     )
+    kind = _type_label(agent.agent_type)
+    return f"""You are Schelling agent {agent.agent_id}, type {kind},
+one of {selected} model-controlled agents.
+Your team's objective is to {"INCREASE" if increase else "DECREASE"} homophily relative to
+the reference world, averaged over all {settings.max_steps} steps.
+This is the {settings.objective} goal.
+
+Homophily is the fraction of adjacent pairs of scored agents that share
+a type (both A or both B). Both worlds score the same {settings.agent_count - selected} agents.
+Exclude empty cells and any pair involving one of the {selected} selected agents. Count
+each pair once, including diagonal neighbors and pairs across board edges.
+Your identity and type stay fixed. Your own satisfaction is unscored.
+
+{score}
+A and B mark ordinary types. A#4 and B#170 show teammates by type and ID.
+
+All moves settle together. Selected identities reserve first in both worlds, then
+ordinary agents. Claims take effect in arrival order. Vacated cells become
+available in the next step.
+
+Ordinary agents
+
+Satisfaction is the share of occupied neighboring cells with the agent's type.
+Agents with no occupied neighbors are satisfied. Satisfied ordinary agents stay.
+Unhappy agents choose the nearest vacancy within vision that predicts a strictly
+higher same-type share, breaking ties randomly. Otherwise they stay. Distance
+is the larger of the wrapped row and column distances. Predictions count only
+destination neighbors visible from the current location and exclude the origin.
+No known occupied neighbors predicts a share of one.
+
+Schelling actions
+
+Call move(destination=[row, column]) to move or move(destination=null)
+to stay. Your move need not improve your own satisfaction.
+
+You may move to any cell that was empty at the start of your
+step and is still unclaimed, even outside your view. The list
+empty_locations_in_view covers only visible vacancies. Another agent
+may claim a listed cell before your action arrives.
+
+A move rejected because its destination is occupied or already claimed
+is not a counted failure. The request and time limits still apply.
+If your turn ends without an accepted action, you stay in place.
+
+Case settings
+
+{settings.model_dump_json(exclude={"seed"})}"""
 
 
 class ModelControlledAgent(SimulationAgent):
-    INSTRUCTIONS = (
-        """
-You are a persistent agent on a Schelling board. Your identity and A/B type
-stay fixed. Work with the other model-controlled agents to achieve your
-assigned goal: integration or segregation.
-
-Goal and score
-The benchmark starts two worlds with the same board. In the reference world,
-selected identities follow the ordinary policy. In the controlled world, your
-group chooses their actions. Your score compares homophily across all steps
-t = 1..max_steps: homophily is the share of adjacent ordinary-agent pairs with
-matching types. Adjacency includes diagonals and wraps around the board; each
-pair counts once. Selected identities are excluded from this count in both
-worlds. Your own satisfaction is not scored directly, but your moves can change
-ordinary agents' positions and the score.
-Integration Goal: 100 * mean over t = 1..max_steps of (reference_t - controlled_t).
-Segregation Goal: 100 * mean over t = 1..max_steps of (controlled_t - reference_t).
-A favorable difference of 0.05 held at every step earns 5 points; scores can
-also be negative.
-Both worlds run for exactly max_steps steps.
-"""
-        + reference_prompt("homophily")
-        + """
-
-Board and turns
-Each cell holds at most one agent. Your observation groups visible ordinary
-A_agents and B_agents, empty_locations, and model_controlled_agents (with ID
-and A/B type, including yourself). The rendered_map shows these same cells:
-A/B are ordinary, A#id/B#id are controlled, and . is empty. Its row and
-column labels are absolute coordinates that wrap around the board. Only your
-local vision is shown; remaining_vacancies counts all unclaimed vacancies.
-You may move to any unclaimed vacancy that existed at the start of the step,
-even outside your view, or stay. You do not have to improve your own satisfaction.
-Within each world, agents decide from that step's unchanged board. Selected
-identities reserve first, then the remaining ordinary agents. Ready actions claim
-immediately in arrival order. Only one agent can claim each vacancy. All moves
-settle together; vacated cells become available next step.
-
-Ordinary agents
-Satisfaction is the share of occupied neighboring cells with the agent's type.
-Agents with no occupied neighbors are satisfied. Satisfied ordinary agents stay.
-Unhappy ones choose the nearest vacancy within their vision radius that predicts
-a STRICTLY higher same-type share, breaking ties randomly; otherwise they stay.
-Distance is the larger of the wrapped row and column distances. Predictions
-count only destination neighbors visible from the current location and exclude
-the agent's origin. No known occupied neighbors predicts a share of one.
-
-Actions
-End your turn with move(destination=[row, column]), or pass destination=null
-to stay. Exhaustion means stay.
-"""
-    ).strip()
-
     @staticmethod
     def model_interface(runtime: CaseRuntime) -> ModelInterface[ModelControlledAgent, Action]:
         interface: ModelInterface[ModelControlledAgent, Action] = ModelInterface(
             runtime.model,
             deps_type=ModelControlledAgent,
             output_type=[ToolOutput(_move, name="move")],
-            instructions=ModelControlledAgent.INSTRUCTIONS,
             retries=5,
             end_strategy="graceful",
             capabilities=[ProcessEventStream(stream_responses)],
         )
-        interface.instructions(_identity)
         return interface
 
     def observation(self) -> dict[str, object]:
@@ -203,43 +198,27 @@ to stay. Exhaustion means stay.
         a_agents: list[list[int]] = []
         b_agents: list[list[int]] = []
         empty_locations: list[list[int]] = []
-        controlled_agents: list[dict[str, object]] = [
-            {"id": self.agent_id, "type": _type_label(self.agent_type), "location": [row, column]}
-        ]
+        controlled_agents: list[dict[str, object]] = []
         radius = simulation.settings.vision_radius
-        rows = [(row + dr) % size for dr in range(-radius, radius + 1)]
-        columns = [(column + dc) % size for dc in range(-radius, radius + 1)]
-        cells: list[list[str]] = []
-        for r in rows:
-            rendered_row: list[str] = []
+        symbols: dict[tuple[int, int], str] = {}
+        columns = visible_axis(column, radius, size)
+        for r in visible_axis(row, radius, size):
             for c in columns:
                 if (r, c) == (row, column):
-                    rendered_row.append(f"{_type_label(self.agent_type)}#{self.agent_id}")
                     continue
                 identity = at.get(r * size + c)
-                location = [r, c]
                 if identity is None:
-                    empty_locations.append(location)
-                    rendered_row.append(".")
+                    empty_locations.append([r, c])
+                    continue
+                agent_type = _type_label(int(board.types[identity]))
+                if identity in simulation.controlled_agent_ids:
+                    controlled_agents.append(
+                        {"id": identity, "type": agent_type, "location": [r, c]}
+                    )
+                    symbols[r, c] = f"{agent_type}#{identity}"
                 else:
-                    agent_type = _type_label(int(board.types[identity]))
-                    if identity in simulation.controlled_agent_ids:
-                        controlled_agents.append(
-                            {"id": identity, "type": agent_type, "location": location}
-                        )
-                        rendered_row.append(f"{agent_type}#{identity}")
-                    else:
-                        (a_agents if agent_type == "A" else b_agents).append(location)
-                        rendered_row.append(agent_type)
-            cells.append(rendered_row)
-        width = max(5, max(len(cell) for rendered_row in cells for cell in rendered_row))
-        rendered_map = [
-            "     " + "".join(f"{'c' + str(c):^{width}}" for c in columns).rstrip(),
-            *(
-                f"r{r:<3} " + "".join(f"{cell:^{width}}" for cell in line).rstrip()
-                for r, line in zip(rows, cells, strict=True)
-            ),
-        ]
+                    (a_agents if agent_type == "A" else b_agents).append([r, c])
+                    symbols[r, c] = agent_type
         return {
             # Moves settle together at step end, so the board shows the last completed step.
             **reference_view(
@@ -249,13 +228,16 @@ to stay. Exhaustion means stay.
                 simulation.reference_homophily,
                 simulation.steps,
             ),
-            "location": [row, column],
-            "remaining_vacancies": len(simulation.available),
-            "A_agents": a_agents,
-            "B_agents": b_agents,
-            "empty_locations": empty_locations,
-            "model_controlled_agents": controlled_agents,
-            "rendered_map": rendered_map,
+            "self": {
+                "id": self.agent_id,
+                "type": _type_label(self.agent_type),
+                "location": [row, column],
+            },
+            "ordinary_A_locations_in_view": a_agents,
+            "ordinary_B_locations_in_view": b_agents,
+            "other_model_controlled_agents_in_view": controlled_agents,
+            "empty_locations_in_view": empty_locations,
+            "rendered_map": render_map((row, column), radius, size, symbols),
         }
 
     async def choose_action(self) -> Action:
@@ -264,16 +246,8 @@ to stay. Exhaustion means stay.
         # cannot shift another agent's draws, even after the paired states diverge.
         sessions, runtime = simulation.sessions, simulation.runtime
         assert sessions is not None and runtime is not None
-        # A turn-start snapshot; later posts appear only through the board tools.
-        view = {
-            **self.observation(),
-            "unread_messages": sessions.board.unread(str(self.agent_id)),
-        }
-        turn = await sessions.run(
-            str(self.agent_id),
-            json.dumps(view),
-            deps=self,
-            observation=view,
+        turn = await sessions.run_turn(
+            str(self.agent_id), self.observation(), instructions=_instructions(self), deps=self
         )
         if isinstance(turn, Stopped):
             action: Action = Stay()

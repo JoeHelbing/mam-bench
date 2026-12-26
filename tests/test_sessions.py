@@ -39,7 +39,9 @@ from mam_bench.communication import MessageBoard
 from mam_bench.config import AgentSettings
 from mam_bench.diagnostics import ExecutionFailure
 from mam_bench.sessions import PROVIDER_RETRY_DELAYS, AgentSessions, Completed, Stopped
-from support import OfflineSandbox, SandboxTestCase
+from mam_bench.simulations.civil_violence.simulation import CivilViolenceSim
+from mam_bench.simulations.schelling.simulation import SchellingSim
+from support import OfflineSandbox, SandboxTestCase, civil, observation, runtime, schelling, stay
 
 
 def _transient_errors() -> list[Exception]:
@@ -250,14 +252,66 @@ class AgentSessionsTests(SandboxTestCase):
                 await task
         self.assertTrue(self.sandboxes[0].closed)
 
+    async def test_turn_prompt_tool_and_workspace_share_one_observation(self) -> None:
+        async def check(role: str, direction: str) -> None:
+            seen: set[int] = set()
+
+            async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                view = observation(messages)
+                replies = {
+                    part.tool_name: part.content
+                    for part in _latest_request(messages).parts
+                    if isinstance(part, ToolReturnPart)
+                }
+                if not replies:
+                    return _response(
+                        ToolCallPart("observe", {}),
+                        ToolCallPart("read_file", {"path": "observation.json"}),
+                    )
+                instructions = info.instructions or ""
+                self.assertTrue(instructions.startswith(f"You are {role} "))
+                self.assertIn(direction, instructions.split("\n\n", 1)[0])
+                self.assertNotIn("software engineering agent", instructions)
+                self.assertIn("Coding environment", instructions)
+                self.assertEqual(replies["observe"], view)
+                # The file tool prefixes its output with the path and line number.
+                file = str(replies["read_file"])
+                self.assertEqual(json.loads(file[file.index("{") :]), view)
+                self.assertEqual(view["message_board"], {"unread_count_at_turn_start": 1})
+                self.assertNotIn("legal_destinations", view)
+                self.assertNotIn("remaining_vacancies", view)
+                seen.add(cast(dict[str, int], view["self"])["id"])
+                return await stay(messages, info)
+
+            with tempfile.TemporaryDirectory() as directory:
+                resources = runtime(Path(directory) / "case", FunctionModel(model))
+                sim = (
+                    SchellingSim(schelling(), runtime=resources)
+                    if role == "Schelling agent"
+                    else CivilViolenceSim(
+                        civil(controlled_role=role.split()[0], police_density=0.25),
+                        runtime=resources,
+                    )
+                )
+                assert sim.sessions is not None
+                async with sim.sessions:
+                    await sim.sessions.board.post("999", "one post")
+                    await sim.step()
+                self.assertEqual(seen, set(sim.controlled_agent_ids))
+
+        await check("Schelling agent", "DECREASE")
+        await check("citizen", "INCREASE")
+        await check("police officer", "INCREASE")
+
     async def test_workspace_is_private_persistent_and_observes_only_local_context(self) -> None:
         async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             instructions = info.instructions or ""
             self.assertIn("Simulation-specific guidance.", instructions)
             self.assertEqual(
-                instructions.count("Use read_messages and post_message to coordinate."), 1
+                instructions.count("Use post_message to broadcast to all model-controlled agents."),
+                1,
             )
-            self.assertIn("Each turn allows up to 25 model requests.", instructions)
+            self.assertIn("up to 25 model requests", instructions)
             names = {tool.name for tool in info.function_tools}
             self.assertIn("shell", names)
             self.assertIn("observe", names)
@@ -445,7 +499,7 @@ class AgentSessionsTests(SandboxTestCase):
                     Agent(FunctionModel(model)), context_window_tokens=260_000, settings=settings
                 )
                 self.assertEqual(await runtime.run("a", "go", deps=None), Completed("ok"))
-                self.assertIn(f"Finish your turn within {expected_timeout}.", seen[0])
+                self.assertIn(f"25 model requests and {expected_timeout}", seen[0])
                 self.assertNotIn("transient API", seen[0])
 
     async def test_provider_errors_that_outlast_retries_stop_the_world(self) -> None:

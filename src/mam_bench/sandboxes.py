@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterable, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -106,6 +106,9 @@ async def connect(
         async with asyncio.timeout(10):
             process.stdin.write_eof()
             await process.stdin.drain.aio()
+            # Release Modal's generator on its owning loop without waiting for more data.
+            if isinstance(channel.reader, AsyncGenerator):
+                await channel.reader.aclose()
             await process.wait.aio()
 
     await channel.prepare(snapshot)

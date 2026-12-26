@@ -7,6 +7,56 @@ from support import SandboxTestCase, civil, records, schelling
 
 
 class SessionsTests(SandboxTestCase):
+    async def test_end_closes_only_the_named_step(self) -> None:
+        runtime = self.runtime("mam end", "mam end")
+        await SchellingSim(schelling(max_steps=2, controlled_agent_count=2)).evaluate(runtime)
+        events = records(self.root / "case" / "events.jsonl")
+        requests = [e["body"]["messages"] for e in events if e["kind"] == "request"]
+        self.assertEqual(len(requests), 4)
+        for messages in requests[:2]:
+            self.assertIn("Step 1 is open", str(messages[-1]))
+        for messages in requests[2:]:
+            tools = [m["content"] for m in messages if m["role"] == "tool"]
+            self.assertEqual(tools, ["Step 1 ended."])
+            self.assertIn("Step 2 is open", str(messages[-1]))
+
+    async def test_read_before_end_reaches_the_next_model_input(self) -> None:
+        runtime = self.runtime(
+            "swarmchat send general peer-note; mam end",
+            "swarmchat read | head -c 800; mam move 8 8; mam end; echo too-late",
+            "mam end",
+        )
+        await SchellingSim(schelling(max_steps=3, controlled_agent_count=2)).evaluate(runtime)
+        events = records(self.root / "case" / "events.jsonl")
+        requests = [e for e in events if e["kind"] == "request" and e["step"] == 3]
+        self.assertEqual(len(requests), 2)
+        for request in requests:
+            tools = [m["content"] for m in request["body"]["messages"] if m["role"] == "tool"]
+            self.assertIn("peer-note", tools[-1])
+            self.assertNotIn("more unread", tools[-1])
+            self.assertIn("outside the board", tools[-1])
+            self.assertNotIn("too-late", tools[-1])
+            self.assertIn("Step 2 ended.", tools[-1])
+
+    async def test_unseen_post_stays_unread_until_delivered(self) -> None:
+        runtime = self.runtime(
+            "swarmchat send general unseen-post; mam end",
+            "swarmchat read >/dev/null; mam end",
+            "swarmchat read; mam end",
+            "swarmchat read",
+            "mam end",
+        )
+        await SchellingSim(schelling(max_steps=4, controlled_agent_count=2)).evaluate(runtime)
+        events = records(self.root / "case" / "events.jsonl")
+        reads = [e for e in events if e.get("method") == "read"]
+        self.assertEqual(len(reads), 6)
+        for e in reads:
+            self.assertEqual("unseen-post" in e["body"], e["step"] in (2, 3))
+        for e in events:
+            if e["kind"] == "request":
+                tools = [m["content"] for m in e["body"]["messages"] if m["role"] == "tool"]
+                self.assertEqual("unseen-post" in str(tools), e["step"] == 4)
+
     async def test_private_move_and_end(self) -> None:
         settings = schelling(max_steps=1, controlled_agent_count=2)
         board = SchellingSim(settings).board

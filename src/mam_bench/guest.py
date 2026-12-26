@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread
-from typing import Any
+from typing import Any, BinaryIO
 
 MAM = """#!/usr/bin/env python
 import json, os, sys, urllib.request, urllib.error
@@ -39,6 +39,14 @@ lock = Lock()
 snapshot = Path("observation.json")
 transcript = Path("transcript.json")
 child: subprocess.Popen | None = None
+active_output: BinaryIO | None = None
+
+
+def captured(output: BinaryIO) -> str:
+    # Do not move the shell's write offset when a background command ends the turn.
+    result = os.pread(output.fileno(), 65537, 0)
+    text = result[:65536].decode(errors="replace")
+    return text + ("\n[truncated]" if len(result) > 65536 else "")
 
 
 def emit(**fields: object) -> None:
@@ -58,11 +66,14 @@ class Relay(BaseHTTPRequestHandler):
         key = secrets.token_hex(8)
         queue = pending[key] = Queue()
         try:
-            emit(
-                id=key,
-                method=self.path.removeprefix("/v1/"),
-                data=base64.b64encode(self.rfile.read(length)).decode(),
-            )
+            data = self.rfile.read(length)
+            method = self.path.removeprefix("/v1/")
+            frame = {}
+            if method == "mam" and (output := active_output) is not None:
+                with suppress(ValueError, OSError):
+                    if json.loads(data) == ["end"]:
+                        frame["closing_output"] = captured(output)
+            emit(id=key, method=method, data=base64.b64encode(data).decode(), **frame)
             answer = queue.get()
         finally:
             pending.pop(key, None)
@@ -89,9 +100,10 @@ def stop() -> None:
 
 
 def bash(frame: dict[str, Any]) -> None:
-    global child
+    global child, active_output
     transcript.write_text(frame["transcript"])
     with tempfile.TemporaryFile() as output:
+        active_output = output
         child = subprocess.Popen(
             ["bash", "-c", frame["command"]],
             stdin=subprocess.DEVNULL,
@@ -106,11 +118,8 @@ def bash(frame: dict[str, Any]) -> None:
             child.wait()
             status = "timed out"
         child = None
-        output.seek(0)
-        result = output.read(65537)
-    text = result[:65536].decode(errors="replace")
-    if len(result) > 65536:
-        text += "\n[truncated]"
+        active_output = None
+        text = captured(output)
     edited = None
     if transcript.is_file() and transcript.stat().st_size <= 8 << 20:
         with transcript.open("rb") as f:

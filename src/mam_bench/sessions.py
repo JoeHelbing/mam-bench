@@ -3,7 +3,7 @@
 import asyncio
 import base64
 import json
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from contextvars import copy_context
@@ -29,14 +29,32 @@ Accepted actions refresh your view in the file and Python helper.
 Only you see your new position until settlement. You can continue working.
 message_board.unread_count_at_turn_start counts unread posts from others
 across your chats when the turn opened. It stays fixed during this turn.
-mam time reports seconds remaining in this shared turn. Run mam end to finish.
+mam time reports seconds remaining in this shared turn. Run mam end to finish
+only this step. Each new step gives you a fresh turn.
 Ending or running out of time closes all commands and chat, including background
 requests. Accepted choices stand. Missing choices mean stay, unchanged activity
 and no arrest. A text-only response forfeits the rest of the turn.
 Use swarmchat --help for channels, DMs, threads, search and files. Everyone
 starts in #general. Accounts are simulation IDs. Messages never wake you.
+Use swarmchat read in a separate Bash call before mam end to see messages
+and respond this step. Output before mam end is available on the next step.
 You may edit prior history in transcript.json (items); the host retains a record.
 """
+
+
+def tool_outputs(body: dict[str, Any]) -> Iterator[str]:
+    """Only the most recent batch of Bash results, in the selected provider's format."""
+    for item in reversed(body.get("messages") or body.get("input") or []):
+        if item.get("role") == "assistant" or item.get("type") == "function_call":
+            break
+        if item.get("role") == "tool":
+            yield item["content"]
+        elif item.get("type") == "function_call_output":
+            yield item["output"]
+        elif isinstance(item.get("content"), list):
+            for block in item["content"]:
+                if block.get("type") == "tool_result":
+                    yield block["content"]
 
 
 class Player(Protocol):
@@ -65,6 +83,7 @@ class Session(Agent):
         self.step = 0
         self.unread_at_start = 0
         self.ended = False
+        self.closing_output = ""
         self.failure: Exception | None = None
 
     @property
@@ -92,7 +111,12 @@ class Session(Agent):
         return max(0.0, self.deadline - monotonic())
 
     def status_line(self) -> str:
-        return f"[harness] {self.remaining():.2f} seconds remaining"
+        if self.ended:
+            return f"[harness] Step {self.step} ended."
+        return (
+            f"[harness] Step {self.step} is open. You may act now. "
+            f"{self.remaining():.2f} seconds remaining."
+        )
 
     def bridge[T](self, operation: Coroutine[Any, Any, T]) -> T:
         future = asyncio.run_coroutine_threadsafe(operation, self.loop)
@@ -129,6 +153,8 @@ class Session(Agent):
         model = self.runtime.model
         body = model.body(self._summary_request or self)
         self.record("request", body=body)
+        if not self._summary_request:
+            self.chat.delivered(self.player.agent_id, tool_outputs(body))
         start = monotonic()
         result = await model.request(body)
         result["_latency_s"] = monotonic() - start
@@ -158,6 +184,7 @@ class Session(Agent):
                     raise ValueError("Expected a command")
                 answer: dict[str, Any] = {"status": 200, "body": "ok"}
                 if args == ["end"]:
+                    self.closing_output = frame.get("closing_output", "")
                     self.ended = True
                 elif args == ["time"]:
                     answer["body"] = str(round(self.remaining(), 3))
@@ -182,7 +209,12 @@ class Session(Agent):
             await self.channel.send({"id": frame["id"], **answer})
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
-        return self.bridge(self.shell(args))
+        try:
+            return self.bridge(self.shell(args))
+        except Cancelled:
+            if not self.ended:
+                raise
+            return f"{self.closing_output}\nStep {self.step} ended.".lstrip("\n")
 
     async def shell(self, args: dict[str, Any]) -> str:
         if self.ended or self._cancel.is_set() or not self.remaining():
@@ -238,6 +270,7 @@ class Session(Agent):
         self.outputs = asyncio.Queue()
         self.step = step
         self.ended = False
+        self.closing_output = ""
         self.reset_cancel()
         self.unread_at_start = self.chat.unread(self.player.agent_id)
         snapshot = self.observation()
@@ -260,7 +293,7 @@ class Session(Agent):
             return "end" if self.ended else "deadline"
         finally:
             self.cancel()
-            self.provider.pair_calls(self.items, "Turn closed")
+            self.provider.pair_calls(self.items, f"Step {self.step} ended.")
             self.save_transcript()
             self.save_meta()
 

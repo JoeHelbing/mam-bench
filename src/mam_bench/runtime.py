@@ -1,204 +1,166 @@
-"""Provider construction and settings shared by every simulation."""
+"""One resolved model per run. Freehand owns provider I/O, retries and history."""
 
-from dataclasses import dataclass
-from typing import cast
+import asyncio
+import json
+import os
+import random
+from contextlib import suppress
+from pathlib import Path
+from threading import Lock
+from typing import Any
 
-from anthropic import AsyncAnthropic
-from openai import AsyncOpenAI
-from openai.types.shared import ReasoningEffort
-from pydantic import Field, SecretStr
-from pydantic_ai.models import Model
-from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
-from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
-from pydantic_ai.models.openrouter import (
-    OpenRouterModel,
-    OpenRouterModelSettings,
-    OpenRouterReasoning,
-)
-from pydantic_ai.profiles.anthropic import AnthropicEffort
-from pydantic_ai.profiles.openai import OpenAIModelProfile
-from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.providers.openrouter import OpenRouterProvider
-from pydantic_ai.providers.vllm import VLLMProvider
-from pydantic_ai.settings import ModelSettings
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from freehand.runtime import providers
+from freehand.runtime.agent import Agent, ModelError
+from pydantic import BaseModel, ConfigDict, Field
 
 from mam_bench.artifacts import ArtifactWriter
-from mam_bench.config import AgentSettings, ModelSelection
-from mam_bench.kludge import OpenAIFixedArrayTransformer, VLLMChatModel, vllm_settings
+from mam_bench.diagnostics import ExecutionFailure
+from mam_bench.model_setup import ResolvedModelSetup
 from mam_bench.qualification import FallbackLedger
-
-# Each provider client retries HTTP 408/409/429, server errors, and connection
-# failures itself with exponential backoff (0.5 s doubling to 8 s, honoring
-# Retry-After), about 80-100 s per request, before a session-level retry.
-PROVIDER_MAX_RETRIES = 16
+from mam_bench.telemetry import current_meter
 
 
-@dataclass(frozen=True)
-class CaseRuntime:
-    """Model access, agent settings, and artifacts for exactly one test case."""
+class Model:
+    def __init__(self, setup: ResolvedModelSetup, writer: ArtifactWriter | None = None) -> None:
+        self.benchmark = setup.selection.benchmark
+        self.setup = setup
+        self.ledger = writer
+        self.spent = 0
+        self.lock = Lock()
+        if setup.router:
+            self.provider = RouterChat()
+            self.key = setup.router.api_key.get_secret_value()
+        else:
+            self.provider = providers.get(setup.config["provider"])
+            self.key = os.environ.get(self.provider.api_key_env)
+        if not self.key:
+            raise ValueError(f"Set {self.provider.api_key_env} before starting the benchmark")
+        if writer and (path := writer.directory / "budget.jsonl").exists():
+            with path.open() as stream:
+                self.spent = sum(json.loads(line)["tokens"] for line in stream)
+
+    def charge(self, tokens: int) -> None:
+        # Freehand sends concurrently in the cohort's worker threads.
+        with self.lock:
+            if tokens > 0 and self.spent + tokens > self.benchmark.run_output_tokens:
+                raise ExecutionFailure("budget", "Run output token allowance exhausted")
+            if self.ledger:
+                self.ledger.append("budget.jsonl", {"tokens": tokens})
+            self.spent += tokens
+
+    async def probe(self, directory: Path) -> None:
+        agent = Probe(self, directory)
+        agent.prompt = "Reply with OK."
+        agent.items = [self.provider.user([{"type": "input_text", "text": agent.prompt}])]
+        if extra := agent.cfg.get("request_extra"):
+            agent.cfg["request_extra"] = {k: v for k, v in extra.items() if k != "tool_choice"}
+        try:
+            await asyncio.to_thread(agent.call_model)
+        except asyncio.CancelledError:
+            agent.cancel()
+            raise
+        except ExecutionFailure as exc:
+            if exc.kind != "provider":
+                raise
+            raise ExecutionFailure(
+                "provider_probe", f"Provider refused the startup request: {exc}"
+            ) from exc
+
+
+class CaseRuntime(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
 
     model: Model
-    settings: AgentSettings
     writer: ArtifactWriter
-    context_window_tokens: int
-    # A benchmark run shares one ledger across its cases; standalone cases have none.
     fallbacks: FallbackLedger | None = None
+    event_lock: Lock = Field(default_factory=Lock, repr=False, exclude=True)
 
 
-class VLLMSettings(BaseSettings):
-    """vLLM credentials loaded from the environment or `.env`."""
+class RouterChat(providers.Chat):
+    """Translate OpenRouter errors for Freehand's existing retry policy."""
 
-    model_config = SettingsConfigDict(
-        env_prefix="VLLM_",
-        env_file=".env",
-        env_file_encoding="utf-8",
-        env_ignore_empty=True,
-        extra="ignore",
-        frozen=True,
-        hide_input_in_errors=True,
-    )
+    def send(self, agent: object, token: str | None, kind: str) -> dict[str, Any]:
+        try:
+            return super().send(agent, token, kind)
+        except providers.HTTPStatusError as exc:
+            if exc.status != 429 or exc.retry_after is not None:
+                raise
+            # OpenRouter's numeric 429 hides the upstream overload from Freehand.
+            # Stagger the cohort without changing the provider or retry limit.
+            with suppress(json.JSONDecodeError):
+                match json.loads(exc.body):
+                    case {"error": {"metadata": {"provider_error_code": "engine_overloaded"}}}:
+                        exc.retry_after = random.randint(12, 23)
+            raise
 
-    # Match VLLMProvider's internal placeholder for the OpenAI client's credential check.
-    api_key: SecretStr = SecretStr("api-key-not-set")
-
-
-class OpenRouterSettings(BaseSettings):
-    """OpenRouter connection settings loaded from the environment or `.env`."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="OPENROUTER_",
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-        frozen=True,
-    )
-
-    base_url: str = "https://openrouter.ai/api/v1"
-    api_key: SecretStr = Field(min_length=1)
-
-
-def create_model(selection: ModelSelection, context_window: int | None = None) -> Model:
-    """Apply shared request overrides; sessions own action and summary output caps.
-
-    `context_window` is the discovered serving window. Toolkit context limits read it
-    from the model; without it they guess from the price registry or assume 200k.
-    """
-
-    agent_settings = selection.settings
-    profile = OpenAIModelProfile()
-    if context_window is not None:
-        profile["context_window"] = context_window
-    if agent_settings.tool_choice == "auto":
-        # Tool-only output implies forcing. Opt out without asserting support
-        # or disabling the providers' conditional safety checks.
-        profile["openai_supports_tool_choice_required"] = False
-    request_settings = ModelSettings(timeout=agent_settings.timeout_seconds)
-    if agent_settings.temperature is not None:
-        request_settings["temperature"] = agent_settings.temperature
-    if agent_settings.top_p is not None:
-        request_settings["top_p"] = agent_settings.top_p
-    if (effort := agent_settings.reasoning_effort) is not None:
-        # Unified thinking only switches reasoning; each runtime's native field
-        # below carries the configured effort verbatim for the provider to judge.
-        request_settings["thinking"] = effort != "none"
-    if agent_settings.top_k is not None:
-        request_settings["extra_body"] = {"top_k": agent_settings.top_k}
-
-    if selection.runtime == "anthropic":
-        request_settings.pop("extra_body", None)
-        if agent_settings.top_k is not None:
-            request_settings["top_k"] = agent_settings.top_k
-        if agent_settings.tool_choice is not None:
-            request_settings["tool_choice"] = agent_settings.tool_choice
-        anthropic_settings = AnthropicModelSettings(
-            **request_settings,
-            anthropic_cache=True,
-            anthropic_cache_instructions=True,
-            anthropic_cache_tool_definitions=True,
+    def from_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        choice = providers.check_json_reply(
+            data["choices"][0], lambda c: c["finish_reason"] != "error"
         )
-        if effort is not None and effort != "none":
-            anthropic_settings["anthropic_effort"] = cast(AnthropicEffort, effort)
-        return AnthropicModel(
-            selection.model,
-            provider=AnthropicProvider(
-                anthropic_client=AsyncAnthropic(max_retries=PROVIDER_MAX_RETRIES)
-            ),
-            settings=anthropic_settings,
-        )
+        result = super().from_json(data)
+        result["finish_reason"] = choice["finish_reason"]
+        if (data.get("usage") or {}).get("completion_tokens") is None:
+            result["usage"].pop("output_tokens", None)
+        return result
 
-    if selection.runtime == "openai":
-        if agent_settings.top_k is not None:
-            raise ValueError("OpenAI does not support settings.top_k")
-        profile["json_schema_transformer"] = OpenAIFixedArrayTransformer
-        openai_settings = OpenAIResponsesModelSettings(
-            **request_settings,
-            openai_store=False,
-            openai_prompt_cache_key=f"mam-bench:{selection.model}",
-        )
-        if effort is not None:
-            openai_settings["openai_reasoning_effort"] = cast(ReasoningEffort, effort)
-        return OpenAIResponsesModel(
-            selection.model,
-            provider=OpenAIProvider(openai_client=AsyncOpenAI(max_retries=PROVIDER_MAX_RETRIES)),
-            profile=profile,
-            settings=openai_settings,
-        )
 
-    if selection.runtime == "vllm":
-        if selection.repetition_detection is not None:
-            request_settings["extra_body"] = {
-                **cast(dict[str, object], request_settings.get("extra_body") or {}),
-                "repetition_detection": selection.repetition_detection.model_dump(),
-            }
-        model = VLLMChatModel(
-            selection.model,
-            profile=profile,
-            provider=VLLMProvider(
-                openai_client=AsyncOpenAI(
-                    base_url=selection.base_url,
-                    api_key=VLLMSettings().api_key.get_secret_value(),
-                    max_retries=PROVIDER_MAX_RETRIES,
-                )
-            ),
-            settings=vllm_settings(selection, request_settings),
-        )
-    else:
-        assert selection.provider is not None
-        settings = OpenRouterSettings()
-        if selection.model.startswith("openai/"):
-            profile["json_schema_transformer"] = OpenAIFixedArrayTransformer
-        if selection.required_tool_choice_supported is False:
-            profile["openai_supports_tool_choice_required"] = False
-        router_settings = OpenRouterModelSettings(
-            **request_settings,
-            openrouter_provider={
-                "only": [selection.provider],
-                "allow_fallbacks": False,
-                "require_parameters": True,
-            },
-        )
-        if effort is not None:
-            router_settings["openrouter_reasoning"] = cast(OpenRouterReasoning, {"effort": effort})
-        router_settings["openrouter_cache_instructions"] = True
-        router_settings["openrouter_cache_messages"] = True
-        router_settings["openrouter_cache_tool_definitions"] = True
-        profile["openai_chat_supports_max_completion_tokens"] = (
-            selection.completion_token_parameter == "max_completion_tokens"
-        )
-        model = OpenRouterModel(
-            selection.model,
-            profile=profile,
-            provider=OpenRouterProvider(
-                openai_client=AsyncOpenAI(
-                    base_url=settings.base_url,
-                    api_key=settings.api_key.get_secret_value(),
-                    default_headers={"X-Title": "MAM-Bench"},
-                    max_retries=PROVIDER_MAX_RETRIES,
-                )
-            ),
-            settings=router_settings,
-        )
+class RunAgent(Agent):
+    def __init__(self, model: Model, root: Path) -> None:
+        super().__init__(root)
+        self.model = model
+        self.provider = model.provider
+        self.cfg.update(model.setup.config)
+        self.cfg.update(max_turns=None, max_cost_usd=None, unbounded_connection_retries=False)
+        self.log_to_stderr = False
+        self.user = "sandbox user"
 
-    return model
+    def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
+        return self.model.key, "api_key"
+
+    def sending(
+        self, body: dict[str, Any], key: str, cache_points: list[int] | None = None
+    ) -> None:
+        self._check_cancel()
+        setup = self.model.setup
+        # The endpoint's advertised token field takes precedence over model-name heuristics.
+        if parameter := setup.metadata.get("completion_token_parameter"):
+            for name in ("max_completion_tokens", "max_tokens"):
+                if name in body and name != parameter:
+                    body[str(parameter)] = body.pop(name)
+                    break
+        self.reserved = (
+            body.get("max_tokens")
+            or body.get("max_output_tokens")
+            or body.get("max_completion_tokens")
+            or setup.output_ceiling
+        )
+        self.model.charge(self.reserved)
+        self.record("request", body=body)
+
+    def call_model(self) -> dict[str, Any]:
+        try:
+            result = super().call_model()
+        except (ModelError, providers.StreamInterrupted) as exc:
+            raise ExecutionFailure("provider", str(exc)) from exc
+        usage = result.get("usage") or {}
+        if (used := usage.get("output_tokens")) is not None:
+            self.model.charge(used - self.reserved)
+        self.record("response", body=result)
+        if meter := current_meter.get():
+            counter = meter.create_counter("gen_ai.client.token.usage")
+            for name in ("input_tokens", "output_tokens"):
+                counter.add(usage.get(name) or 0, {"type": name})
+        return result
+
+    def record(self, kind: str, **fields: object) -> None:
+        raise NotImplementedError
+
+
+class Probe(RunAgent):
+    @property
+    def tools(self) -> list[dict[str, Any]]:
+        return []
+
+    def record(self, kind: str, **fields: object) -> None:
+        if self.model.ledger:
+            self.model.ledger.append("probe.jsonl", {"kind": kind, **fields})

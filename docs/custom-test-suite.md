@@ -60,12 +60,13 @@ more than one quarter of the board. The vision diameter
 | `max_jail_term` | Positive integer | Inclusive upper bound on a sampled jail term (`1` to `max_jail_term` steps in custody). |
 | `seed` | Nonnegative integer | Random seed for the paired worlds. |
 | `max_steps` | Integer at least 1 | Step limit; custom cases can differ from the shipped suite. |
-| `controlled_agent_count` | `16` | Number of citizens or police replaced with model-controlled agents. |
+| `controlled_agent_count` | Positive integer | Number of citizens or police replaced with model-controlled agents. |
 
 Each population is `round(board_size ** 2 * density)` (ties to even).
 The two densities and the rounded populations must not exceed board capacity.
-The selected role needs at least 16 agents. At least one ordinary citizen must
-remain after excluding controlled citizens from scoring.
+The selected role must have at least `controlled_agent_count` members. You can
+control every police officer, but at least one ordinary citizen must remain
+for scoring.
 
 Unknown fields and missing required fields fail validation. The suite must have
 at least one case. Omitting `--suite` uses the shipped six-case

@@ -1,42 +1,29 @@
 """Explicit development fixtures and scripted provider responses; no suite calibration."""
 
+import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
-from collections.abc import AsyncIterator, Generator
-from contextlib import contextmanager
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
-from typing import cast
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError
+from urllib.request import Request
 
 import httpx2 as httpx
 from openai import AsyncOpenAI
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelRequest,
-    ModelResponse,
-    TextContent,
-    TextPart,
-    ThinkingPart,
-    ToolCallPart,
-    UserPromptPart,
-)
-from pydantic_ai.models.function import (
-    AgentInfo,
-    DeltaThinkingCalls,
-    DeltaThinkingPart,
-    DeltaToolCall,
-    DeltaToolCalls,
-    FunctionModel,
-)
-from pydantic_ai.workspaces import LocalWorkspaceBackend, WorkspaceRef
 
 from mam_bench.artifacts import ArtifactWriter
-from mam_bench.config import AgentSettings, ModelSelection
-from mam_bench.runtime import CaseRuntime
-from mam_bench.sandboxes import ModalSettings
-from mam_bench.sessions import PROVIDER_RETRY_DELAYS
+from mam_bench.config import BenchmarkSettings, ModelSelection
+from mam_bench.model_setup import resolve_model_setup
+from mam_bench.runtime import CaseRuntime, Model
+from mam_bench.sandboxes import GUEST, Channel, ModalSettings
 from mam_bench.simulations.civil_violence.settings import CivilViolenceSettings
 from mam_bench.simulations.schelling.settings import SchellingSettings
 
@@ -47,52 +34,140 @@ ModalSettings.model_config["env_file"] = None
 os.environ.update(MODAL_TOKEN_ID="offline-id", MODAL_TOKEN_SECRET="offline-secret")
 
 
-class OfflineSandbox(LocalWorkspaceBackend):
-    """Exercise real file/command tools without contacting the Modal service."""
-
-    def __init__(self, root: Path, options: dict[str, object]) -> None:
-        super().__init__(root)
-        self.options = options
-        self.closed = False
-
-    @property
-    def ref(self) -> WorkspaceRef:
-        return WorkspaceRef(provider="modal", id=str(self._working_dir))
-
-    async def get_sandbox(self) -> None:
-        pass
-
-
 class SandboxTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         super().setUp()
-        scratch = Path(".scratch/test-sandboxes")
-        scratch.mkdir(parents=True, exist_ok=True)
-        directory = tempfile.TemporaryDirectory(dir=scratch)
-        self.addCleanup(directory.cleanup)
-        self.sandboxes: list[OfflineSandbox] = []
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.sandboxes: list[Path] = []
+        self.closed: list[Path] = []
+        self.finished: list[Path] = []
 
-        def backend(**options: object) -> OfflineSandbox:
-            root = Path(directory.name).resolve() / str(len(self.sandboxes))
-            root.mkdir()
-            value = OfflineSandbox(root, options)
-            self.sandboxes.append(value)
-            return value
+        async def new(timeout: int) -> Path:
+            path = self.root / f"guest-{len(self.sandboxes)}"
+            path.mkdir()
+            self.sandboxes.append(path)
+            return path
 
-        async def destroy(_capability: object, ref: WorkspaceRef) -> None:
-            next(value for value in self.sandboxes if value.ref == ref).closed = True
+        async def connect(path: Path, snapshot: dict, seconds: float) -> tuple:
+            process = await asyncio.create_subprocess_exec(
+                "python",
+                "-I",
+                "-u",
+                "-c",
+                GUEST,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                cwd=path,
+                limit=16 << 20,
+            )
+            assert process.stdin and process.stdout
+            channel = Channel(process.stdout, process.stdin.write, process.stdin.drain)
 
-        for replacement in (
-            patch("pydantic_ai_harness.modal_sandbox.ModalSandboxBackend", backend),
-            patch("pydantic_ai_harness.modal_sandbox.ModalSandbox.destroy", destroy),
-            # Keep the retry count but skip the real backoff waits.
-            patch("mam_bench.sessions.PROVIDER_RETRY_DELAYS", (0.0,) * len(PROVIDER_RETRY_DELAYS)),
-            patch.dict(
-                os.environ, MODAL_TOKEN_ID="offline-id", MODAL_TOKEN_SECRET="offline-secret"
-            ),
-        ):
-            replacement.start()
-            self.addCleanup(replacement.stop)
+            async def close() -> None:
+                assert process.stdin
+                process.stdin.close()
+                await process.wait()
+                self.finished.append(path)
+
+            await channel.prepare(snapshot)
+            return channel, close
+
+        self.enterContext(patch("mam_bench.sessions.new_workspace", new))
+        self.enterContext(patch("mam_bench.sessions.connect", connect))
+        self.enterContext(
+            patch("mam_bench.sessions.terminate", AsyncMock(side_effect=self.closed.append))
+        )
+
+    async def runtime(
+        self,
+        *commands: str,
+        path: Path | None = None,
+        timeout_seconds: float = 300,
+        fail_when: str | None = None,
+        delay_tool: float = 0,
+    ) -> CaseRuntime:
+        self.enterContext(scripted(*commands, fail_when=fail_when, delay_tool=delay_tool))
+        selected = selection().model_copy(
+            update={"benchmark": BenchmarkSettings(turn_timeout_seconds=timeout_seconds)}
+        )
+        with served_model():
+            setup = await resolve_model_setup(selected)
+        return CaseRuntime(model=Model(setup), writer=ArtifactWriter(path or self.root / "case"))
+
+
+@contextmanager
+def scripted(
+    *commands: str, fail_when: str | None = None, delay_tool: float = 0
+) -> Generator[list[dict]]:
+    """Replace urllib HTTP responses beneath Freehand's real OpenRouter transport."""
+    calls: dict[str, int] = {}
+    requests: list[dict] = []
+
+    def respond(request: Request, **_: object) -> BytesIO:
+        assert isinstance(request.data, bytes) and request.full_url.endswith("/chat/completions")
+        body = json.loads(request.data)
+        requests.append(body)
+        if fail_when is not None and fail_when in str(body):
+            raise stack.enter_context(
+                HTTPError(
+                    request.full_url,
+                    400,
+                    "refused",
+                    Message(),
+                    BytesIO(b'{"error":{"message":"overload"}}'),
+                )
+            )
+        if delay_tool and any(m.get("role") == "tool" for m in body["messages"]):
+            time.sleep(delay_tool)
+        message: dict[str, object] = {"role": "assistant", "content": "OK"}
+        if body.get("tools"):
+            agent = body["messages"][0]["content"]
+            index = calls.get(agent, 0)
+            calls[agent] = index + 1
+            command = commands[index] if index < len(commands) else "mam end"
+            if command != "PLAIN":
+                message.update(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": str(index),
+                            "type": "function",
+                            "function": {
+                                "name": "bash",
+                                "arguments": json.dumps({"command": command}),
+                            },
+                        }
+                    ],
+                )
+        data = {
+            "choices": [
+                {
+                    "message": message,
+                    "finish_reason": "tool_calls" if "tool_calls" in message else "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+        }
+        return reply(data)
+
+    with (
+        ExitStack() as stack,
+        patch.dict(
+            os.environ,
+            OPENROUTER_API_KEY="offline-test-key",
+            OPENROUTER_BASE_URL="https://openrouter.ai/api/v1",
+        ),
+        patch("urllib.request.OpenerDirector.open", side_effect=respond),
+    ):
+        yield requests
+
+
+class Reply(BytesIO):
+    headers = {"Content-Type": "application/json"}
+
+
+def reply(data: dict) -> Reply:
+    return Reply(json.dumps(data).encode())
 
 
 def schelling(**updates: object) -> SchellingSettings:
@@ -136,9 +211,9 @@ def civil(**updates: object) -> CivilViolenceSettings:
 
 def selection() -> ModelSelection:
     return ModelSelection(
-        runtime="vllm",
-        model="scripted",
-        base_url="http://127.0.0.1:1/v1",
+        runtime="openrouter",
+        model="vendor/scripted",
+        provider="vendor",
     )
 
 
@@ -147,10 +222,24 @@ def served_model(context_window: int = 260_000) -> Generator[None]:
     """Serve real offline discovery requests for scripted benchmark runs."""
 
     def respond(request: httpx.Request) -> httpx.Response:
-        assert (request.method, request.url.path) == ("GET", "/v1/models")
+        assert request.method == "GET"
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": []})
+        assert request.url.path == "/v1/models/vendor/scripted/endpoints"
         return httpx.Response(
             200,
-            json={"data": [{"id": "scripted", "max_model_len": context_window}]},
+            json={
+                "data": {
+                    "endpoints": [
+                        {
+                            "tag": "vendor",
+                            "provider_name": "vendor",
+                            "status": 0,
+                            "context_length": context_window,
+                        }
+                    ]
+                }
+            },
         )
 
     def client(**_: object) -> AsyncOpenAI:
@@ -161,104 +250,11 @@ def served_model(context_window: int = 260_000) -> Generator[None]:
         )
 
     with (
-        patch.dict(os.environ, {"UNUSED_OFFLINE_TEST_KEY": "offline-test-key"}),
+        patch.dict(os.environ, {"OPENROUTER_API_KEY": "offline-test-key"}),
         patch("mam_bench.model_setup.AsyncOpenAI", side_effect=client),
     ):
         yield
 
 
-def observation(messages: list[ModelMessage]) -> dict[str, object]:
-    for message in reversed(messages):
-        if isinstance(message, ModelRequest):
-            for part in message.parts:
-                if isinstance(part, UserPromptPart):
-                    content = part.content
-                    text = (
-                        content
-                        if isinstance(content, str)
-                        else next(
-                            (
-                                item.content
-                                for item in content
-                                if isinstance(item, TextContent) and item.content.startswith("{")
-                            ),
-                            "",
-                        )
-                    )
-                    if text.startswith("{"):
-                        return cast(dict[str, object], json.loads(text))
-    raise AssertionError("missing JSON observation")
-
-
-def turn_calls(messages: list[ModelMessage]) -> list[str]:
-    """Function-tool calls since the latest observation (not previous turns)."""
-    start = max(
-        index
-        for index, message in enumerate(messages)
-        if isinstance(message, ModelRequest)
-        and any(
-            isinstance(part, UserPromptPart)
-            and isinstance(part.content, str)
-            and part.content.startswith("{")
-            for part in message.parts
-        )
-    )
-    return [
-        part.tool_name
-        for message in messages[start + 1 :]
-        if isinstance(message, ModelResponse)
-        for part in message.parts
-        if isinstance(part, ToolCallPart)
-    ]
-
-
-async def stay(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    names = {tool.name for tool in info.output_tools}
-    if "act" in names:
-        view = observation(messages)
-        person = cast(dict[str, object], view["self"])
-        if person.get("jailed"):
-            part = ToolCallPart("defer", {})
-        elif person["role"] == "police":
-            part = ToolCallPart("act", {"destination": None, "target_location": None})
-        else:
-            part = ToolCallPart("act", {"active": False, "destination": None})
-    else:
-        part = ToolCallPart("move", {"destination": None})
-    return ModelResponse(parts=[part])
-
-
-def streaming_model(model: FunctionModel) -> FunctionModel:
-    """Expose scripted replies as native chunks for streaming simulation turns."""
-
-    async def stream(
-        messages: list[ModelMessage], info: AgentInfo
-    ) -> AsyncIterator[str | DeltaToolCalls | DeltaThinkingCalls]:
-        response = await model.request(messages, info.model_settings, info.model_request_parameters)
-        for index, part in enumerate(response.parts):
-            if isinstance(part, TextPart):
-                yield part.content
-            elif isinstance(part, ThinkingPart):
-                yield {index: DeltaThinkingPart(content=part.content)}
-            elif isinstance(part, ToolCallPart):
-                yield {
-                    index: DeltaToolCall(
-                        part.tool_name, part.args_as_json_str(), tool_call_id=part.tool_call_id
-                    )
-                }
-
-    model.stream_function = stream
-    return model
-
-
-def runtime(path: Path, model: FunctionModel | None = None, **settings: object) -> CaseRuntime:
-    return CaseRuntime(
-        streaming_model(model or FunctionModel(stay)),
-        AgentSettings.model_validate({"timeout_seconds": 5, **settings}),
-        ArtifactWriter(path),
-        context_window_tokens=260_000,
-    )
-
-
-def records(path: Path) -> list[dict[str, object]]:
+def records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()]

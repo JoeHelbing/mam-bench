@@ -1,23 +1,18 @@
 """Discover serving constraints before running cases; YAML owns request choices."""
 
 import logging
-from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 
+from freehand.runtime import providers
+from freehand.runtime.agent import DEFAULT_CONFIG
+from genai_prices.data_snapshot import get_snapshot
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic_ai.exceptions import ModelAPIError
-from pydantic_ai.messages import ModelRequest, UserPromptPart
-from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.openai import OpenAIResponsesModel
-from pydantic_ai.settings import ModelSettings
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from mam_bench.config import AgentSettings, ModelSelection
-from mam_bench.diagnostics import ExecutionFailure
-from mam_bench.runtime import OpenRouterSettings, VLLMSettings, create_model
+from mam_bench.config import ModelSelection
 
 logger = logging.getLogger(__name__)
 
@@ -64,25 +59,92 @@ class CatalogResponse(BaseModel):
     data: list[CatalogEntry]
 
 
-class VLLMModelMetadata(BaseModel):
-    model_config = ConfigDict(extra="ignore", strict=True)
+class OpenRouterSettings(BaseSettings):
+    """OpenRouter connection settings loaded from the environment or `.env`."""
 
-    id: str
-    max_model_len: int | None = Field(default=None, gt=0)
+    model_config = SettingsConfigDict(
+        env_prefix="OPENROUTER_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+    )
+
+    base_url: str = "https://openrouter.ai/api/v1"
+    api_key: SecretStr = Field(min_length=1)
 
 
-@dataclass(frozen=True)
-class ResolvedModelSetup:
-    """Requested selection, discovered context and JSON-safe serving evidence."""
+class ResolvedModelSetup(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     selection: ModelSelection
     context_window_tokens: int
+    output_ceiling: int
+    config: dict[str, Any]
     metadata: dict[str, object]
+    router: OpenRouterSettings | None = Field(default=None, repr=False, exclude=True)
 
 
-async def _fetch_endpoints(model: str) -> tuple[EndpointResponse, AdvertisedReasoning | None]:
+def _resolved(
+    selection: ModelSelection,
+    context: int,
+    ceiling: int,
+    metadata: dict[str, object],
+    router: OpenRouterSettings | None = None,
+) -> ResolvedModelSetup:
+    options = selection.freehand
+    if options.max_output_tokens is not None and options.max_output_tokens > ceiling:
+        raise ValueError("freehand.max_output_tokens exceeds the selected serving limit")
+    provider = {
+        "openai": providers.RESPONSES,
+        "anthropic": providers.ANTHROPIC,
+        "openrouter": providers.CHAT,
+    }[selection.runtime]
+    if (
+        selection.runtime == "anthropic"
+        and options.reasoning_effort is not None
+        and providers.claude_name(selection.model).startswith(providers.NO_ADAPTIVE_THINKING)
+    ):
+        raise ValueError("Freehand does not apply reasoning_effort to this Anthropic model")
+    cfg: dict[str, Any] = {
+        "provider": provider,
+        "model": selection.model,
+        "api_base": providers.get(provider).api_base,
+        "context_window": context,
+        "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"],
+        "max_output_tokens": DEFAULT_CONFIG["max_output_tokens"],
+        **options.model_dump(exclude_none=True),
+    }
+    # Keep compaction enabled for persistent sessions, including short contexts.
+    threshold = int(context * 0.7)
+    cfg["compaction"] = {
+        "enabled": True,
+        "threshold_tokens": threshold,
+        "reserve_tokens": context - threshold,
+        "keep_recent_tokens": min(40_000, threshold // 4),
+    }
+    if router is not None:
+        cfg["stream"] = False  # Inspect final choice errors and missing usage before accounting.
+        cfg["api_base"] = router.base_url
+        cfg.setdefault("request_extra", {})["provider"] = {
+            "only": [selection.provider],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+        }
+    return ResolvedModelSetup(
+        selection=selection,
+        context_window_tokens=context,
+        output_ceiling=ceiling,
+        config=cfg,
+        metadata=metadata,
+        router=router,
+    )
+
+
+async def _fetch_endpoints(
+    model: str, connection: OpenRouterSettings
+) -> tuple[EndpointResponse, AdvertisedReasoning | None]:
     """Endpoint limits plus the model's advertised reasoning options, if any."""
-    connection = OpenRouterSettings()
     async with AsyncOpenAI(
         base_url=connection.base_url,
         api_key=connection.api_key.get_secret_value(),
@@ -100,37 +162,6 @@ async def _fetch_endpoints(model: str) -> tuple[EndpointResponse, AdvertisedReas
         return EndpointResponse.model_validate(payload), reasoning
 
 
-async def probe_request(model: Model, settings: AgentSettings) -> None:
-    """Send one real request with the run's settings so a provider refusal stops setup."""
-    request_settings = ModelSettings()
-    if settings.max_completion_tokens is not None:
-        request_settings["max_tokens"] = settings.max_completion_tokens
-    try:
-        await model.request(
-            [ModelRequest(parts=[UserPromptPart("Reply with OK.")])],
-            request_settings,
-            ModelRequestParameters(),
-        )
-    except ModelAPIError as error:
-        raise ExecutionFailure(
-            "provider_probe", f"Provider refused the startup request: {error}"
-        ) from error
-
-
-async def _fetch_vllm_model(selection: ModelSelection) -> VLLMModelMetadata:
-    async with AsyncOpenAI(
-        base_url=selection.base_url,
-        api_key=VLLMSettings().api_key.get_secret_value(),
-        max_retries=0,
-        timeout=30,
-    ) as client:
-        models = await client.models.list()
-        for model in models.data:
-            if model.id == selection.model:
-                return VLLMModelMetadata.model_validate(model.model_dump())
-    raise ValueError(f"Selected model {selection.model!r} is not served by the vLLM endpoint")
-
-
 def _matches_provider(endpoint: EndpointMetadata, provider: str) -> bool:
     selected = provider.casefold()
     tag = endpoint.tag.casefold()
@@ -139,80 +170,35 @@ def _matches_provider(endpoint: EndpointMetadata, provider: str) -> bool:
     )
 
 
-def _resolve_limits(
-    settings: AgentSettings,
-    context: int,
-    output_limits: list[int],
-    prompt_context: int | None = None,
-) -> AgentSettings:
-    output_fields = ("max_completion_tokens", "summary_completion_tokens")
-    default_output = min([max(1, context // 4), *output_limits])
-    settings = settings.model_copy(
-        update={
-            field: default_output for field in output_fields if getattr(settings, field) is None
-        }
-    )
-    settings.compaction_tail(prompt_context if prompt_context is not None else context)
-    for field in output_fields:
-        requested = getattr(settings, field)
-        if requested is not None and requested > min([context, *output_limits]):
-            raise ValueError(f"settings.{field} exceeds the selected serving limit")
-    return settings
-
-
 async def resolve_model_setup(selection: ModelSelection) -> ResolvedModelSetup:
-    """Discover serving limits and default output caps to a quarter of context."""
+    """Resolve provider constraints before constructing any Agent Session."""
     if selection.runtime in ("openai", "anthropic"):
-        model = create_model(selection)
         try:
-            context = model.context_window
-        finally:
-            if isinstance(model, (AnthropicModel, OpenAIResponsesModel)):
-                await model.client.close()
+            _, entry = get_snapshot().find_provider_model(
+                selection.model, provider=None, provider_id=selection.runtime, provider_api_url=None
+            )
+            context = entry.context_window
+        except LookupError:
+            context = None
         if context is None:
             service = "OpenAI" if selection.runtime == "openai" else "Anthropic"
-            raise ValueError(f"Selected {service} model has no PydanticAI context metadata")
-        selection.settings.compaction_tail(context)
-        for cap in (
-            selection.settings.max_completion_tokens,
-            selection.settings.summary_completion_tokens,
-        ):
-            if cap is not None and cap > context:
-                raise ValueError("Completion token limit exceeds the selected model context")
-        return ResolvedModelSetup(
+            raise ValueError(f"Selected {service} model has no genai-prices context metadata")
+        return _resolved(
             selection,
             context,
+            context,
             {
-                "source": "pydantic_ai_model_profile",
+                "source": "genai_prices",
                 "model": selection.model,
                 "context_window_tokens": context,
-                "output_limit_policy": "Omitted caps use native provider defaults",
-                "advertised_reasoning": None,
-            },
-        )
-
-    if selection.runtime == "vllm":
-        model = await _fetch_vllm_model(selection)
-        if model.max_model_len is None:
-            raise ValueError("Selected vLLM model does not report its serving context limit")
-        selection = selection.model_copy(
-            update={"settings": _resolve_limits(selection.settings, model.max_model_len, [])}
-        )
-        return ResolvedModelSetup(
-            selection,
-            model.max_model_len,
-            {
-                "source": "vllm_models",
-                "fetched_at": datetime.now(UTC).isoformat(),
-                "model": model.model_dump(mode="json"),
-                "context_window_tokens": model.max_model_len,
                 "advertised_reasoning": None,
             },
         )
 
     requested_provider = selection.provider
     assert requested_provider is not None
-    response, advertised = await _fetch_endpoints(selection.model)
+    connection = OpenRouterSettings()
+    response, advertised = await _fetch_endpoints(selection.model, connection)
     endpoints = [
         endpoint
         for endpoint in response.data.endpoints
@@ -230,22 +216,24 @@ async def resolve_model_setup(selection: ModelSelection) -> ResolvedModelSetup:
     output_limits = [
         e.max_completion_tokens for e in endpoints if e.max_completion_tokens is not None
     ]
-    selection = selection.model_copy(
-        update={
-            "settings": _resolve_limits(selection.settings, context, output_limits, prompt_context)
-        }
-    )
-
     known_parameters = [
         set(endpoint.supported_parameters)
         for endpoint in endpoints
         if endpoint.supported_parameters is not None
     ]
     supported = set[str].intersection(*known_parameters) if known_parameters else None
-    # Explicit sampling and reasoning values are the provider's to accept or refuse.
     if supported is not None and not {"tools", "tool_choice"} <= supported:
         raise ValueError("Selected provider endpoints do not support tools and tool_choice")
-    effort = selection.settings.reasoning_effort
+    options = selection.freehand
+    extra = options.request_extra
+    if (
+        extra
+        and supported is not None
+        and (unsupported := set(extra.model_dump(exclude_none=True)) - supported)
+    ):
+        raise ValueError(f"Unsupported OpenRouter settings: {sorted(unsupported)}")
+    choice = extra.tool_choice if extra else None
+    effort = options.reasoning_effort
     efforts = advertised.supported_efforts if advertised is not None else None
     if effort is not None and efforts is not None and effort not in efforts:
         # OpenRouter remaps valid-but-unadvertised efforts without an error.
@@ -257,33 +245,27 @@ async def resolve_model_setup(selection: ModelSelection) -> ResolvedModelSetup:
             raise ValueError("Selected endpoints have no shared completion token parameter")
         completion_parameter = "max_completion_tokens"
 
-    required_support = None
-    if any(
-        e.supports_tool_choice is not None and e.supports_tool_choice.get("required") is False
-        for e in endpoints
-    ):
-        required_support = False
-    if required_support is False and any(
-        e.supports_tool_choice is not None and e.supports_tool_choice.get("auto") is False
-        for e in endpoints
-    ):
+    unsupported_modes = {
+        mode
+        for endpoint in endpoints
+        for mode, allowed in (endpoint.supports_tool_choice or {}).items()
+        if allowed is False
+    }
+    if {"auto", "required"} <= unsupported_modes:
         raise ValueError("Selected endpoints have no shared usable tool_choice mode")
-    if selection.settings.tool_choice is not None and any(
-        e.supports_tool_choice is not None
-        and e.supports_tool_choice.get(selection.settings.tool_choice) is False
-        for e in endpoints
-    ):
+    if choice in unsupported_modes:
         raise ValueError("Explicit tool_choice is unsupported by selected endpoints")
-    effective = selection.with_setup(completion_parameter, required_support)
+    effective = selection
     # Provider routing takes slugs; metadata may also match a display name.
     if requested_provider.casefold() == endpoints[0].provider_name.casefold():
         matching_tags = {endpoint.tag.split("/", 1)[0] for endpoint in endpoints}
         if len(matching_tags) != 1:
             raise ValueError("Provider display name matches multiple slugs; choose a provider tag")
         effective = effective.model_copy(update={"provider": matching_tags.pop()})
-    return ResolvedModelSetup(
+    return _resolved(
         effective,
         prompt_context,
+        min([context, *output_limits]),
         {
             "source": "openrouter_model_endpoints",
             "fetched_at": datetime.now(UTC).isoformat(),
@@ -296,9 +278,11 @@ async def resolve_model_setup(selection: ModelSelection) -> ResolvedModelSetup:
             "supported_parameters": sorted(supported) if supported is not None else None,
             "parameter_metadata_complete": len(known_parameters) == len(endpoints),
             "completion_token_parameter": completion_parameter,
+            "required_tool_choice_supported": False if "required" in unsupported_modes else None,
             "endpoint_status_policy": "Only status=0 accepted; not a health guarantee",
             "advertised_reasoning": advertised.model_dump(mode="json")
             if advertised is not None
             else None,
         },
+        router=connection,
     )

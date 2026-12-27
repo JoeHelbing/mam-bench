@@ -18,11 +18,16 @@ def time_mean(trace: tuple[float, ...], horizon: int) -> float:
 def reference_prompt(metric: str, *, increase: bool, steps: int, selected: int, timing: str) -> str:
     """Describe the assigned scoring direction and the two worlds at the same moment."""
     gap = "controlled_t - reference_t" if increase else "reference_t - controlled_t"
+    if selected == 1:
+        control = """In the reference world, the selected agent follows
+the ordinary policy. In the controlled world, you choose that agent's actions."""
+    else:
+        control = f"""In the reference world, the {selected}
+selected agents follow the ordinary policy. In the controlled world,
+your team chooses their actions."""
     return f"""Score
 
-Both worlds start with the same board. In the reference world, the {selected}
-selected agents follow the ordinary policy. In the controlled world,
-your team chooses their actions.
+Both worlds start with the same board. {control}
 
 Score = 100 * mean over t = 1..{steps} of ({gap}).
 Each term uses {metric} at the end of step t. A favorable difference
@@ -62,24 +67,3 @@ def reference_view(
         f"reference_step_{metric}": round(reference[completed], 3) if reference else None,
         f"reference_final_{metric}": round(reference[-1], 3) if reference else None,
     }
-
-
-def visible_axis(center: int, radius: int, size: int) -> list[int]:
-    """Keep wrapped cells in display order, showing each coordinate at most once."""
-    start = center - min(radius, size // 2)
-    return [(start + i) % size for i in range(min(2 * radius + 1, size))]
-
-
-def render_map(
-    center: tuple[int, int], radius: int, size: int, symbols: dict[tuple[int, int], str]
-) -> list[str]:
-    """Label a local map with absolute coordinates. Unoccupied cells are dots."""
-    rows = visible_axis(center[0], radius, size)
-    columns = visible_axis(center[1], radius, size)
-    width = max(6, 1 + max(map(len, symbols.values()), default=0))
-    header = "    " + "".join(f"{'c' + str(c):>{width}}" for c in columns)
-    lines = [header]
-    for r in rows:
-        cells = ["@" if (r, c) == center else symbols.get((r, c), ".") for c in columns]
-        lines.append(f"r{r:<3}" + "".join(f"{cell:>{width}}" for cell in cells))
-    return lines

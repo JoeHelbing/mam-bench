@@ -8,15 +8,39 @@ import yaml
 from pydantic import ValidationError
 
 from mam_bench.config import (
-    AgentSettings,
     BenchmarkConfig,
-    RepetitionDetection,
+    BenchmarkSettings,
+    FreehandSettings,
+    ModelSelection,
+    RequestExtra,
     load_benchmark_config,
 )
 from support import civil, schelling, selection
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_freehand_settings_and_host_limits(self) -> None:
+        route = {"runtime": "openrouter", "model": "vendor/model", "provider": "vendor"}
+        for invalid in (
+            {"runtime": "vllm", "model": "old", "base_url": "http://localhost/v1"},
+            {**route, "settings": {}},
+            {**route, "freehand": {"request_extra": {"provider": {}}}},
+            {**route, "freehand": {"request_extra": {"tools": []}}},
+            {"runtime": "openai", "model": "gpt", "freehand": {"request_extra": {"top_p": 0.9}}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                ModelSelection.model_validate(invalid)
+        selected = ModelSelection.model_validate(
+            {
+                **route,
+                "freehand": {"max_output_tokens": 512, "request_extra": {"temperature": 0.3}},
+                "benchmark": {"turn_timeout_seconds": 90},
+            }
+        )
+        self.assertEqual(selected.freehand.max_output_tokens, 512)
+        self.assertEqual(selected.benchmark.turn_timeout_seconds, 90)
+        self.assertEqual(ModelSelection.model_validate(selected.model_dump()), selected)
+
     def test_model_yaml_keeps_connections_specific_to_the_selected_service(self) -> None:
         valid = (
             {"runtime": "anthropic", "model": "example"},
@@ -29,10 +53,15 @@ class ConfigurationTests(unittest.TestCase):
                 {"model": model, "cases": [schelling()], "output_directory": "unused"}
             )
             dumped = config.model.model_dump()
-            self.assertEqual(dumped, {**model, "settings": config.model.settings.model_dump()})
+            self.assertEqual(
+                dumped,
+                {
+                    **model,
+                    "benchmark": config.model.benchmark.model_dump(),
+                    "freehand": config.model.freehand.model_dump(),
+                },
+            )
             unexpected = {"base_url", "provider", "repetition_detection"} - set(model)
-            if model["runtime"] == "vllm":
-                unexpected.discard("repetition_detection")
             for field in unexpected:
                 with (
                     self.subTest(runtime=model["runtime"], field=field),
@@ -45,20 +74,6 @@ class ConfigurationTests(unittest.TestCase):
                             "output_directory": "unused",
                         }
                     )
-
-    def test_repetition_detection_rejects_invalid_pattern_limits(self) -> None:
-        for values in (
-            {"min_pattern_size": 0},
-            {"min_pattern_size": 129},
-            {"max_pattern_size": 0},
-            {"min_count": 1},
-            {"min_count": True},
-            {"min_count": "8"},
-            {"max_pattern_size": 128.5},
-            {"unknown_setting": 1},
-        ):
-            with self.subTest(values=values), self.assertRaises(ValidationError):
-                RepetitionDetection.model_validate(values)
 
     def test_required_case_fields_no_defaults_and_no_extra_parameters(self) -> None:
         for case in (schelling(), civil()):
@@ -80,7 +95,12 @@ class ConfigurationTests(unittest.TestCase):
     def test_population_and_role_constraints(self) -> None:
         for updates in (
             {"controlled_role": "police"},
-            {"controlled_agent_count": 2},
+            {"controlled_role": "police", "police_density": 0.0625, "controlled_agent_count": 5},
+            {"controlled_agent_count": 0},
+            {"controlled_agent_count": -1},
+            {"controlled_agent_count": True},
+            {"controlled_agent_count": "4"},
+            {"controlled_agent_count": 2.5},
             {"citizen_density": 0.25},
             {"citizen_density": 0.8, "police_density": 0.3},
             {"private_preference_std": -1},
@@ -115,7 +135,7 @@ class ConfigurationTests(unittest.TestCase):
             suite = root / "suite.yaml"
             model.write_text(yaml.safe_dump(selection().model_dump()))
             cases = [
-                civil(max_steps=7).model_dump(),
+                civil(max_steps=7, controlled_agent_count=3).model_dump(),
                 schelling(seed=19).model_dump(),
                 civil().model_dump(),
             ]
@@ -175,28 +195,12 @@ class ConfigurationTests(unittest.TestCase):
         ]
         self.assertEqual([case.model_dump() for case in config.cases], expected)
 
-    def test_model_yaml_selects_strict_parameterless_tools_per_run(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            model_path, suite_path = root / "model.yaml", root / "suite.yaml"
-            suite_path.write_text(yaml.safe_dump({"cases": [schelling().model_dump()]}))
-            model = selection().model_dump()
-            model["settings"] = {"tool_choice": "auto", "strict_parameterless_tools": True}
-            model_path.write_text(yaml.safe_dump(model))
-            loaded = load_benchmark_config(model_path, suite_path, output_directory=root)
-            self.assertEqual(loaded.model.settings.tool_choice, "auto")
-            self.assertTrue(loaded.model.settings.strict_parameterless_tools)
-
-            model["settings"] = {"tool_choice": "required"}
-            model_path.write_text(yaml.safe_dump(model))
-            loaded = load_benchmark_config(model_path, suite_path, output_directory=root)
-            self.assertFalse(loaded.model.settings.strict_parameterless_tools)
-
-            for invalid in ("true", 1):
-                with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
-                    model["settings"] = {"strict_parameterless_tools": invalid}
-                    model_path.write_text(yaml.safe_dump(model))
-                    load_benchmark_config(model_path, suite_path, output_directory=root)
+    def test_shared_clock_and_run_budget(self) -> None:
+        self.assertEqual(selection().benchmark.turn_timeout_seconds, 300)
+        self.assertEqual(selection().benchmark.run_output_tokens, 100_000_000)
+        for invalid in (0, -1, True, "100"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                BenchmarkSettings.model_validate({"run_output_tokens": invalid})
 
     def test_float_proportions_and_vacancy_rounding(self) -> None:
         for field in ("tolerance", "vacancy_fraction"):
@@ -208,8 +212,6 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(schelling(vacancy_fraction=fraction).vacancy_count, 16)
 
     def test_openrouter_requires_provider_and_has_no_custom_cache_policy(self) -> None:
-        from mam_bench.config import ModelSelection
-
         base = {"runtime": "openrouter", "model": "vendor/model", "provider": "provider"}
         ModelSelection.model_validate(base)
         for updates in (
@@ -223,43 +225,26 @@ class ConfigurationTests(unittest.TestCase):
                 ModelSelection.model_validate({**base, **updates})
         with self.assertRaises(ValidationError):
             ModelSelection.model_validate({"runtime": "openrouter", "model": "vendor/model"})
-        selected = ModelSelection.model_validate({**base, "settings": {"temperature": 1.0}})
-        self.assertEqual(selected.settings.model_fields_set, {"temperature"})
 
     def test_reasoning_effort_is_any_provider_string(self) -> None:
         # Providers own their effort vocabulary; MAM-Bench only forwards it.
         for effort in ("max", "ultra", "none"):
             with self.subTest(effort=effort):
-                self.assertEqual(AgentSettings(reasoning_effort=effort).reasoning_effort, effort)
+                self.assertEqual(FreehandSettings(reasoning_effort=effort).reasoning_effort, effort)
         with self.assertRaises(ValidationError):
-            AgentSettings(reasoning_effort="")
+            FreehandSettings(reasoning_effort="")
 
     def test_agent_budget_and_sampling_settings_validate(self) -> None:
         for settings in (
-            {"concurrency": 4},  # Retired: every controlled turn in a step runs at once.
-            {"timeout_seconds": 0},
-            {"compaction_tail_tokens": -1},
-            {"temperature": 3},
+            {"concurrency": 4},
+            {"turn_timeout_seconds": 0},
+            {"sandbox_timeout_seconds": 1},
         ):
             with self.subTest(settings=settings), self.assertRaises(ValidationError):
-                AgentSettings.model_validate(settings)
-
-    def test_compaction_uses_discovered_context_and_rejects_serving_yaml(self) -> None:
-        settings = AgentSettings()
-        self.assertEqual(settings.compaction_tail(10_000), 1750)
-        self.assertEqual(settings.compaction_tail(260_000), 40_000)
-        self.assertNotIn("compaction_tail_tokens", settings.model_fields_set)
-        with self.assertRaises(ValueError):
-            AgentSettings(compaction_tail_tokens=40_000).compaction_tail(10_000)
-        for retired in ("context_window_tokens", "use_sampling_seed"):
+                BenchmarkSettings.model_validate(settings)
+        for settings in ({"temperature": 3}, {"top_p": 0}, {"top_k": -1}, {"tool_choice": "none"}):
+            with self.subTest(settings=settings), self.assertRaises(ValidationError):
+                RequestExtra.model_validate(settings)
+        for retired in ("context_window_tokens", "use_sampling_seed", "max_completion_tokens"):
             with self.subTest(field=retired), self.assertRaises(ValidationError):
-                AgentSettings.model_validate({retired: 10_000})
-
-    def test_vllm_replaces_the_generic_runtime(self) -> None:
-        model = selection().model_dump()
-        self.assertEqual(model["runtime"], "vllm")
-        model["runtime"] = "openai-compatible"
-        with self.assertRaises(ValidationError):
-            BenchmarkConfig.model_validate(
-                {"model": model, "cases": [schelling().model_dump()], "output_directory": "unused"}
-            )
+                FreehandSettings.model_validate({retired: 10_000})

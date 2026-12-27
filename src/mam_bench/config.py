@@ -5,115 +5,56 @@ from pathlib import Path
 from typing import Annotated, Literal, Self, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mam_bench.simulations.civil_violence.settings import CivilViolenceSettings
 from mam_bench.simulations.schelling.settings import SchellingSettings
 
 
-class AgentSettings(BaseModel):
-    """How MAM-Bench calls PydanticAI agents."""
-
+class Settings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+
+class BenchmarkSettings(Settings):
+    turn_timeout_seconds: float = Field(default=300.0, gt=0)
+    run_output_tokens: int = Field(default=100_000_000, gt=0, strict=True)
+    sandbox_timeout_seconds: int = Field(default=43_200, ge=10, le=86_400, strict=True)
+
+
+class RequestExtra(Settings):
+    """Only these OpenRouter options may override the host's request."""
 
     temperature: float | None = Field(default=None, ge=0, le=2)
     top_p: float | None = Field(default=None, gt=0, le=1)
-    top_k: int | None = Field(default=None, ge=0)
-    # Forwarded verbatim; the provider owns the vocabulary and rejects what it lacks.
-    reasoning_effort: str | None = Field(default=None, min_length=1)
-    max_completion_tokens: int | None = Field(default=None, gt=0)
+    top_k: int | None = Field(default=None, ge=0, strict=True)
     tool_choice: Literal["required", "auto"] | None = None
-    strict_parameterless_tools: bool = Field(default=False, strict=True)
-    timeout_seconds: float = Field(default=3_600.0, gt=0)
-    compaction_trigger_fraction: float = Field(default=0.7, gt=0, lt=1)
-    compaction_tail_tokens: int | None = Field(default=None, ge=0)
-    summary_completion_tokens: int | None = Field(default=None, gt=0)
-    sandbox_timeout_seconds: int = Field(default=43_200, ge=10, le=86_400, strict=True)
-
-    def compaction_tail(self, context_window_tokens: int) -> int:
-        """Resolve the retained history against the actual serving context."""
-        trigger_tokens = int(context_window_tokens * self.compaction_trigger_fraction)
-        tail = self.compaction_tail_tokens
-        if tail is None:
-            tail = min(40_000, trigger_tokens // 4)
-        if tail >= trigger_tokens:
-            raise ValueError("compaction_tail_tokens must be below the compaction trigger")
-        return tail
 
 
-class RepetitionDetection(BaseModel):
-    """Stop consecutive repeated token patterns on supporting vLLM endpoints."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    min_pattern_size: int = Field(default=16, ge=1, strict=True)
-    max_pattern_size: int = Field(default=128, ge=1, strict=True)
-    min_count: int = Field(default=8, ge=2, strict=True)
-
-    @model_validator(mode="after")
-    def validate_pattern_sizes(self) -> Self:
-        if self.min_pattern_size > self.max_pattern_size:
-            raise ValueError("min_pattern_size must not exceed max_pattern_size")
-        return self
+class FreehandSettings(Settings):
+    reasoning_effort: str | None = Field(default=None, min_length=1)
+    max_output_tokens: int | None = Field(default=None, gt=0, strict=True)
+    request_extra: RequestExtra | None = None
 
 
-class ModelSelection(BaseModel):
-    """Validate existing model YAML; native PydanticAI models own requests."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    runtime: Literal["openrouter", "vllm", "openai", "anthropic"]
+class ModelSelection(Settings):
+    runtime: Literal["openrouter", "openai", "anthropic"]
     model: str = Field(min_length=1)
-    settings: AgentSettings = AgentSettings()
     provider: str | None = Field(
         default=None, min_length=1, pattern=r"^\S(?:.*\S)?$", exclude_if=lambda v: v is None
     )
-    base_url: str | None = Field(default=None, exclude_if=lambda v: v is None)
-    repetition_detection: RepetitionDetection | None = Field(
-        default=None, exclude_if=lambda v: v is None
-    )
-
-    # Derived by preflight, never accepted as user configuration.
-    _completion_token_parameter: Literal["max_tokens", "max_completion_tokens"] = PrivateAttr(
-        default="max_tokens"
-    )
-    _required_tool_choice_supported: bool | None = PrivateAttr(default=None)
+    freehand: FreehandSettings = FreehandSettings()
+    benchmark: BenchmarkSettings = BenchmarkSettings()
 
     @model_validator(mode="after")
     def validate_connection(self) -> Self:
-        required = {
-            "vllm": {"base_url"},
-            "openrouter": {"provider"},
-        }.get(self.runtime, set())
-        allowed = required | {"runtime", "model", "settings"}
-        if self.runtime == "vllm":
-            allowed.add("repetition_detection")
-        if unexpected := self.model_fields_set - allowed:
-            raise ValueError(f"Unexpected fields for {self.runtime}: {sorted(unexpected)}")
-        if missing := {field for field in required if getattr(self, field) is None}:
-            raise ValueError(f"Missing fields for {self.runtime}: {sorted(missing)}")
-        if self.runtime == "openrouter" and re.fullmatch(r"\S+/\S+", self.model) is None:
-            raise ValueError("OpenRouter model must use vendor/model format")
+        if self.runtime == "openrouter":
+            if self.provider is None:
+                raise ValueError("OpenRouter requires provider")
+            if re.fullmatch(r"\S+/\S+", self.model) is None:
+                raise ValueError("OpenRouter model must use vendor/model format")
+        elif "provider" in self.model_fields_set or self.freehand.request_extra is not None:
+            raise ValueError("provider and freehand.request_extra require OpenRouter")
         return self
-
-    @property
-    def completion_token_parameter(self) -> Literal["max_tokens", "max_completion_tokens"]:
-        return self._completion_token_parameter
-
-    @property
-    def required_tool_choice_supported(self) -> bool | None:
-        return self._required_tool_choice_supported
-
-    def with_setup(
-        self,
-        completion_token_parameter: Literal["max_tokens", "max_completion_tokens"] = "max_tokens",
-        required_tool_choice_supported: bool | None = None,
-    ) -> Self:
-        """Attach verified runtime decisions without adding YAML configuration fields."""
-        resolved = self.model_copy()
-        resolved._completion_token_parameter = completion_token_parameter
-        resolved._required_tool_choice_supported = required_tool_choice_supported
-        return resolved
 
 
 # Both shipped and custom suites use the same discriminated case schema.

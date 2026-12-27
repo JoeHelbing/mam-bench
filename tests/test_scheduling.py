@@ -10,7 +10,7 @@ from mam_bench.scheduling import TurnScheduler
 
 class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
     async def test_selected_cohort_finishes_before_ordinary_cohort(self) -> None:
-        scheduler = TurnScheduler(seed=12, concurrency=3)
+        scheduler = TurnScheduler(seed=12)
         accepted: list[int] = []
 
         async def act(identity: int) -> None:
@@ -20,7 +20,7 @@ class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(accepted[:2]), {1, 2})
         self.assertEqual(set(accepted[2:]), {3, 4})
 
-    async def test_a_whole_cohort_runs_at_once_by_default(self) -> None:
+    async def test_a_whole_cohort_runs_at_once(self) -> None:
         scheduler = TurnScheduler(seed=5)
         together = asyncio.Barrier(16)
         ordinary_started_after: list[int] = []
@@ -41,7 +41,7 @@ class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ordinary_started_after, [16] * 4)
 
     async def test_admission_ignores_caller_order_and_rejects_overlap(self) -> None:
-        scheduler = TurnScheduler(seed=77, concurrency=3)
+        scheduler = TurnScheduler(seed=77)
 
         async def order(selected: Iterable[int], ordinary: Iterable[int]) -> list[int]:
             accepted: list[int] = []
@@ -61,7 +61,7 @@ class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
             await order((1,), (1,))
 
     async def test_ready_turns_finish_without_waiting_for_earlier_turns(self) -> None:
-        scheduler = TurnScheduler(seed=71, concurrency=4)
+        scheduler = TurnScheduler(seed=71)
         identities = [4, 3, 2, 1]
         expected = sorted(identities)
         scheduler.rng(0, "police", 0, "_order_selected").shuffle(expected)
@@ -96,7 +96,7 @@ class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted[-1], expected[0])
 
     async def test_retry_does_not_block_other_turns(self) -> None:
-        scheduler = TurnScheduler(seed=1, concurrency=2)
+        scheduler = TurnScheduler(seed=1)
         order = [1, 2]
         scheduler.rng(0, "police", 0, "_order_selected").shuffle(order)
         first_attempted = asyncio.Event()
@@ -124,71 +124,8 @@ class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(run, 1)
         self.assertEqual(accepted, list(reversed(order)))
 
-    async def test_fast_turn_frees_slot_while_slow_turn_is_still_running(self) -> None:
-        scheduler = TurnScheduler(seed=14, concurrency=2)
-        order = list(range(3))
-        scheduler.rng(0, "citizen", 0, "_order_selected").shuffle(order)
-        unblock_first = asyncio.Event()
-        first_two_started = asyncio.Event()
-        third_started = asyncio.Event()
-        begun: list[int] = []
-
-        async def act(identity: int) -> None:
-            begun.append(identity)
-            if len(begun) == 2:
-                first_two_started.set()
-            if identity == order[0]:
-                await unblock_first.wait()
-            elif identity == order[2]:
-                third_started.set()
-
-        run = asyncio.create_task(
-            scheduler.run(step=0, phase="citizen", selected=range(3), ordinary=(), act=act)
-        )
-        try:
-            await asyncio.wait_for(first_two_started.wait(), 1)
-            await asyncio.wait_for(third_started.wait(), 1)
-            self.assertFalse(run.done())
-        finally:
-            unblock_first.set()
-            await asyncio.wait_for(run, 1)
-        self.assertEqual(begun, order)
-
-    async def test_rolling_admission_never_exceeds_cap(self) -> None:
-        scheduler = TurnScheduler(seed=3, concurrency=2)
-        expected = list(range(5))
-        scheduler.rng(0, "citizen", 0, "_order_selected").shuffle(expected)
-        begun: list[int] = []
-        active = 0
-        peak = 0
-        unblock = asyncio.Event()
-        first_two_started = asyncio.Event()
-
-        async def act(identity: int) -> None:
-            nonlocal active, peak
-            active += 1
-            peak = max(peak, active)
-            begun.append(identity)
-            if len(begun) == 2:
-                first_two_started.set()
-            await unblock.wait()
-            active -= 1
-
-        run = asyncio.create_task(
-            scheduler.run(
-                step=0, phase="citizen", selected=reversed(range(5)), ordinary=(), act=act
-            )
-        )
-        await asyncio.wait_for(first_two_started.wait(), 1)
-        self.assertEqual(begun, expected[:2])
-        self.assertEqual(peak, 2)
-        unblock.set()
-        await asyncio.wait_for(run, 1)
-        self.assertEqual(set(begun), set(range(5)))
-        self.assertEqual(peak, 2)
-
-    async def test_failure_cancels_and_joins_admitted_peers(self) -> None:
-        scheduler = TurnScheduler(seed=2, concurrency=2)
+    async def test_failure_cancels_and_joins_all_peers(self) -> None:
+        scheduler = TurnScheduler(seed=2)
         order = list(range(3))
         scheduler.rng(0, "citizen", 0, "_order_selected").shuffle(order)
         begun: list[int] = []
@@ -208,8 +145,8 @@ class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(
                 scheduler.run(step=0, phase="citizen", selected=range(3), ordinary=(), act=act), 1
             )
-        self.assertEqual(begun, order[:2])
-        self.assertEqual(cancelled, [order[0]])
+        self.assertEqual(begun, order)
+        self.assertCountEqual(cancelled, [order[0], order[2]])
         accepted: list[int] = []
 
         async def again(identity: int) -> None:
@@ -218,16 +155,16 @@ class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
         await scheduler.run(step=1, phase="citizen", selected=(7,), ordinary=(), act=again)
         self.assertEqual(accepted, [7])
 
-    async def test_cancelling_run_joins_all_admitted_work(self) -> None:
-        scheduler = TurnScheduler(seed=7, concurrency=2)
-        both_started = asyncio.Event()
+    async def test_cancelling_run_joins_all_cohort_work(self) -> None:
+        scheduler = TurnScheduler(seed=7)
+        all_started = asyncio.Event()
         begun: set[int] = set()
         cancelled: set[int] = set()
 
         async def act(identity: int) -> None:
             begun.add(identity)
-            if len(begun) == 2:
-                both_started.set()
+            if len(begun) == 3:
+                all_started.set()
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -237,15 +174,15 @@ class TurnSchedulerTests(unittest.IsolatedAsyncioTestCase):
         run = asyncio.create_task(
             scheduler.run(step=0, phase="citizen", selected=(1, 2, 3), ordinary=(), act=act)
         )
-        await asyncio.wait_for(both_started.wait(), 1)
+        await asyncio.wait_for(all_started.wait(), 1)
         run.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(run, 1)
         self.assertEqual(cancelled, begun)
-        self.assertEqual(len(begun), 2)
+        self.assertEqual(len(begun), 3)
 
     async def test_simultaneous_failures_leave_no_unretrieved_exception(self) -> None:
-        scheduler = TurnScheduler(seed=4, concurrency=2)
+        scheduler = TurnScheduler(seed=4)
         ready = asyncio.Event()
         started = asyncio.Event()
         count = 0

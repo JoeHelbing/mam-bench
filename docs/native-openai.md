@@ -11,11 +11,11 @@ Put `OPENAI_API_KEY`, `MODAL_TOKEN_ID`, and `MODAL_TOKEN_SECRET` in your Git-ign
 
 ```yaml
 runtime: openai
-model: gpt-4.1-mini
+model: gpt-5-mini
 ```
 
 Replace `model` with the exact model ID you want to evaluate. The example uses
-provider defaults for generation and the standard benchmark session settings.
+Freehand defaults for generation and the standard benchmark session settings.
 
 ## Run the full suite
 
@@ -38,12 +38,13 @@ artifacts without a final score.
 
 ## Choose evaluation settings
 
-Optional overrides belong under `settings`, using the existing model YAML
-format. Use `reasoning_effort` to choose the model's thinking mode,
-`max_completion_tokens` and `summary_completion_tokens` for explicit generation
-limits, and `timeout_seconds` for the turn deadline.
-Choose limits appropriate for the selected model and intended evaluation.
-The example leaves these overrides unset. Output defaults to at most 16,384 tokens per call.
+Freehand sends a reasoning effort (default `high`) to the Responses API.
+Choose a model that supports the requested effort.
+
+Set `freehand.max_output_tokens` for an explicit output cap and
+`benchmark.turn_timeout_seconds` for the shared turn deadline (default 300).
+Freehand handles history summaries and can lower their limit to fit context.
+The native adapter takes no `provider` or `freehand.request_extra` fields.
 The host looks up context in genai-prices. Unknown context stops setup.
 
 To replace the shipped cases, add `--suite path/to/suite.yaml`. See the

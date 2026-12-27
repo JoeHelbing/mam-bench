@@ -27,7 +27,8 @@ class SchellingSim:
         self.rng = np.random.default_rng(settings.seed)
         positions = initial_locations(settings.board_size, settings.agent_count, self.rng)
         self.board = Board(
-            settings.board_size, (Occupant(i, loc) for i, loc in enumerate(positions))
+            settings.board_size,
+            (Occupant(agent_id=i, location=loc) for i, loc in enumerate(positions)),
         )
         self.metrics = Metrics(settings, self.board)
         self.controlled_agent_ids: tuple[int, ...] = (
@@ -39,7 +40,11 @@ class SchellingSim:
             else OrdinaryAgent(self, identity)
             for identity in range(settings.agent_count)
         )
-        self.sessions = AgentSessions(runtime) if runtime else None
+        self.sessions = (
+            AgentSessions(runtime, (a for a in self.agents if isinstance(a, ModelControlledAgent)))
+            if runtime
+            else None
+        )
         self.reference_homophily: tuple[float, ...] | None = None
         self.steps = 0
         self._stepping = False
@@ -58,7 +63,9 @@ class SchellingSim:
 
     async def _act(self, identity: int) -> None:
         with self.board.turn(identity):
-            destination = await self.agents[identity].choose_action()
+            agent = self.agents[identity]
+            assert isinstance(agent, OrdinaryAgent)
+            destination = agent.propose_action()
             if destination is not None:
                 self.board.move(identity, destination)
 
@@ -68,16 +75,13 @@ class SchellingSim:
         self._stepping = True
         try:
             selected = self.settings.controlled_agent_ids
-            if self.sessions:
-                await self.sessions.begin(
-                    (a for a in self.agents if isinstance(a, ModelControlledAgent)), self.steps + 1
-                )
             await self.scheduler.run(
                 step=self.steps,
                 phase="schelling",
                 selected=selected,
                 ordinary=(a.agent_id for a in self.agents if a.agent_id not in selected),
                 act=self._act,
+                sessions=self.sessions,
             )
             self.board.settle()
             self.metrics.refresh(self.board)

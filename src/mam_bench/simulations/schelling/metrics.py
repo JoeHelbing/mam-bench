@@ -28,7 +28,6 @@ class Metrics:
         self.cells.fill(0)
         self.cells.flat[self.locations] = self.types
 
-    def neighbor_counts(self) -> tuple[NDArray[np.int16], NDArray[np.int16]]:
         a = np.zeros(self.cells.shape, dtype=np.int16)
         b = np.zeros(self.cells.shape, dtype=np.int16)
         for dr in (-1, 0, 1):
@@ -37,13 +36,10 @@ class Metrics:
                     neighbor = np.roll(self.cells, shift=(-dr, -dc), axis=(0, 1))
                     a += neighbor == 1
                     b += neighbor == 2
-        return a, b
-
-    def satisfaction(self) -> NDArray[np.bool_]:
-        a, b = self.neighbor_counts()
+        self.neighbor_counts = a, b
         total = a + b
         same = np.where(self.cells == 1, a, b)
-        return (self.cells != 0) & (
+        self.satisfied = (self.cells != 0) & (
             (total == 0) | (same / np.maximum(total, 1) >= self.settings.tolerance)
         )
 
@@ -68,4 +64,4 @@ class Metrics:
     def ordinary_satisfaction(self) -> float:
         scored = np.ones(len(self.types), dtype=np.bool_)
         scored[list(self.settings.controlled_agent_ids)] = False
-        return float(np.mean(self.satisfaction().flat[self.locations[scored]]))
+        return float(np.mean(self.satisfied.flat[self.locations[scored]]))

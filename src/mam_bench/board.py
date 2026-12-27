@@ -2,20 +2,20 @@
 
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass
 from functools import cache
 from typing import Annotated
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 type Coordinate = tuple[int, int]
 BoardSize = Annotated[int, Field(strict=True, ge=3, le=255)]
 
 
-@dataclass
-class Occupant:
+class Occupant(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     agent_id: int
     location: Coordinate | None
 

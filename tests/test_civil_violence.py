@@ -24,7 +24,7 @@ class CivilViolenceTests(SandboxTestCase):
                 settings = civil(
                     controlled_role=role, police_density=0.25, vision_radius=2, max_steps=1
                 )
-                runtime = self.runtime(path=self.root / role)
+                runtime = await self.runtime(path=self.root / role)
                 result = await CivilViolenceSim(settings).evaluate(runtime)
                 seen = {
                     e["agent_id"]: e["snapshot"]
@@ -160,7 +160,7 @@ class CivilViolenceTests(SandboxTestCase):
                         objective=goal,
                         police_density=0.25 if role == "police" else 0,
                     )
-                    resources = self.runtime(path=Path(directory) / "case")
+                    resources = await self.runtime(path=Path(directory) / "case")
                     result = await CivilViolenceSim(settings).evaluate(resources)
                     ordinary = records(resources.writer.directory / "ordinary.jsonl")
                     controlled = records(resources.writer.directory / "controlled.jsonl")

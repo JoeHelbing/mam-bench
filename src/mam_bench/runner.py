@@ -14,9 +14,9 @@ from pydantic import BaseModel, ConfigDict, computed_field
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.config import BenchmarkConfig, ModelSelection
 from mam_bench.diagnostics import ExecutionFailure, failure_trace
-from mam_bench.model_setup import ResolvedModelSetup, probe_request, resolve_model_setup
+from mam_bench.model_setup import ResolvedModelSetup, resolve_model_setup
 from mam_bench.qualification import FallbackLedger
-from mam_bench.runtime import CaseRuntime, Model, create_model
+from mam_bench.runtime import CaseRuntime, Model
 from mam_bench.simulations.civil_violence.results import EvaluationResult as CivilViolenceResult
 from mam_bench.simulations.civil_violence.simulation import CivilViolenceSim
 from mam_bench.simulations.schelling.results import EvaluationResult as SchellingResult
@@ -69,8 +69,10 @@ def _effective_model(setup: ResolvedModelSetup) -> dict[str, object]:
         # Request decisions that a resumed attempt must reproduce exactly.
         "setup": {
             "context_window_tokens": setup.context_window_tokens,
-            "completion_token_parameter": selection.completion_token_parameter,
-            "required_tool_choice_supported": selection.required_tool_choice_supported,
+            "freehand": setup.config,
+            "output_ceiling": setup.output_ceiling,
+            "completion_token_parameter": setup.metadata.get("completion_token_parameter"),
+            "required_tool_choice_supported": setup.metadata.get("required_tool_choice_supported"),
         },
         "metadata": setup.metadata,
     }
@@ -103,20 +105,14 @@ def load_incomplete_run(directory: Path) -> BenchmarkConfig:
     return config
 
 
-def _create_model(setup: ResolvedModelSetup) -> Model:
-    return create_model(setup.selection)
-
-
 class BenchmarkRunner:
     def __init__(
         self,
         config: BenchmarkConfig,
         *,
-        model_factory: Callable[[ResolvedModelSetup], Model] = _create_model,
         resume: Path | None = None,
     ) -> None:
         self.config = config
-        self.model_factory = model_factory
         self.resume = resume
         self.results: list[CaseResult] = []
         self.output_directory: Path | None = None
@@ -191,7 +187,6 @@ class BenchmarkRunner:
             self.output_directory = self.resume
         writer: ArtifactWriter | None = None
         case_writer: ArtifactWriter | None = None
-        model: Model | None = None
         case_index: int | None = None
         try:
             writer = ArtifactWriter(self.output_directory, existing=self.resume is not None)
@@ -214,20 +209,13 @@ class BenchmarkRunner:
             if on_case is not None:
                 for index, result in enumerate(self.results):
                     on_case(index, result)
-            model = self.model_factory(setup)
-            model.track(writer)
-            await probe_request(model, setup.selection.settings)
+            model = Model(setup, writer)
+            await model.probe(writer.directory / "probe")
             for case_index, settings in enumerate(self.config.cases[first:], start=first):
                 case_writer = ArtifactWriter(
                     self.output_directory / "cases" / f"{case_index + 1:03d}"
                 )
-                runtime = CaseRuntime(
-                    model,
-                    setup.selection.settings,
-                    case_writer,
-                    setup.context_window_tokens,
-                    fallbacks,
-                )
+                runtime = CaseRuntime(model=model, writer=case_writer, fallbacks=fallbacks)
                 simulation = (
                     SchellingSim(settings)
                     if isinstance(settings, SchellingSettings)
@@ -290,6 +278,3 @@ class BenchmarkRunner:
             if not isinstance(error, Exception):
                 raise
             raise BenchmarkRunFailure(case_index, kind) from error
-        finally:
-            if model is not None:
-                await model.client.close()

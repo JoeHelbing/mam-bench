@@ -4,6 +4,7 @@
 <output>/<timestamp>-<uuid>/
   config.json                   # original requested model and suite
   effective-model.json          # requested settings, request setup, serving facts
+  probe.jsonl                    # tool-free startup requests and responses
   budget.jsonl                   # output reservations and refunds across attempts
   attempts.jsonl                # one record per attempt: source commit, cases run
   completed-cases.jsonl         # attempt, fallback counts, and result per case
@@ -38,14 +39,13 @@ simulation-specific state, and intermediate measurements. Case results contain
 the exact settings, scored/controlled identities, both outcomes (reference and
 controlled), and the case score. Those same result objects feed
 saved and displayed totals.
-The effective setup records discovered context/capabilities separately from
-requested settings. It does not claim to know unreported endpoint generation
-defaults. Requested sampling and reasoning values are forwarded verbatim; the
-provider accepts or refuses them. For OpenRouter, `advertised_reasoning` records
+The effective setup records Freehand settings and discovered constraints.
+Freehand translates the requested options into provider-specific fields.
+For OpenRouter, `advertised_reasoning` records
 the catalog's reasoning options beside the requested effort, and an unadvertised
 effort logs `reasoning_effort.unadvertised` without stopping the run, because
-OpenRouter can remap such efforts silently. Before any case starts, one probe
-request with the run's settings must succeed; a refusal stops setup with kind
+OpenRouter can remap such efforts silently. Before any case starts, a tool-free
+probe must succeed. A provider error stops setup with kind
 `provider_probe` and the provider's reason.
 
 ## Reconstructing a turn
@@ -63,11 +63,11 @@ messages follow SwarmChat membership rules. The relay accepts requests up to
 6 MiB, with a 4 MiB per-file limit and 64 MiB storage quota per account.
 Keep this directory private, including account data and the server's keys.
 
-For standard SwarmChat CLI reads and waits, the host delays read receipts
-until the corresponding Bash output reaches a successful model request.
-A complete displayed post includes any attachment details. Seeing a post
-does not establish that the agent opened the file. Redirected, truncated
-or reformatted output can leave a post unread.
+SwarmChat advances read state on the script's acknowledgment. A script can
+redirect a read, print just an attachment ID or truncate the post. The
+receipt alone establishes neither model delivery nor file access. For a
+command that ends the turn, inspect `closing_output` on the `mam end` event
+and compare it with the next step's request.
 
 `turns.jsonl` gives the shared monotonic deadline, elapsed seconds, reason
 and per-turn usage. Check `cost_known` before interpreting a cost estimate.
@@ -79,13 +79,14 @@ Use response events for individual request timing and reported usage.
 An explicit `mam end` succeeds even when an agent chooses no actions. A plain
 reply, refusal, context stop or deadline without an explicit end counts once
 against qualification. Accepted claims and delivered messages stand.
-Provider SDKs retry transient errors up to three times inside the time window.
+Freehand handles transient errors and retries within the turn deadline.
 A surfaced provider error aborts the run as incomplete. When the deadline wins
 the race with a pending request, that turn expires. The host cannot infer
 whether serving latency or model behavior was responsible.
 
-The run reserves the entire output cap before dispatch and refunds the
-difference when usage arrives. Calls interrupted before usage arrives retain
+Each attempt reserves its output cap before dispatch. An uncapped request
+reserves the discovered output ceiling or, when unknown, the context length.
+The run refunds the difference when usage arrives. Calls interrupted before usage arrives retain
 the reservation. Resume reads the same ledger, including failed attempts.
 An exhausted budget stops the run without a score. A new allowance requires
 a new run. Missing failure records are possible after a disk or process failure.

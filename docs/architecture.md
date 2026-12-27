@@ -1,15 +1,21 @@
 # Source walkthrough
 
 For either simulation, start at [main.py](../main.py): parse an explicit model file
-and suite, then [config.py](../src/mam_bench/config.py) validates the complete nested
-configuration with one model-YAML record, rather than separate provider-selection
-classes. [model_setup.py](../src/mam_bench/model_setup.py) discovers serving
-constraints from vLLM or OpenRouter and looks up native context sizes in
-genai-prices. The runner builds one [provider](../src/mam_bench/runtime.py)
-per run and a fresh case runtime per simulation. Freehand formats requests and
-interprets replies. Async OpenAI and Anthropic clients send non-streaming
-requests on the host. Each request reserves its output allowance before
-concurrent work can spend it. The host retains provider credentials.
+and suite. [config.py](../src/mam_bench/config.py) separates the service and model
+from optional Freehand generation settings and benchmark limits.
+[model_setup.py](../src/mam_bench/model_setup.py) discovers OpenRouter routes
+or looks up native context sizes in genai-prices. It validates explicit options
+and resolves the provider, context and generation settings once.
+
+The [runner](../src/mam_bench/runner.py) builds one
+[Model](../src/mam_bench/runtime.py) per run. The startup probe and every
+case share this model and its output ledger. Each Freehand agent uses the
+same configuration. Freehand builds, sends, validates and retries requests
+using Chat Completions for OpenRouter, Responses for OpenAI, and Messages
+for Anthropic. The host keeps credentials, reserves output before each
+attempt and refunds unused tokens when usage arrives. The OpenRouter
+adapter checks for errors inside HTTP 200 replies and preserves missing
+usage so the ledger can retain the reservation.
 
 Both simulations use the same [Board](../src/mam_bench/board.py) in each
 world. It owns placement, wrapped coordinates, occupancy, vacancy claims,
@@ -22,7 +28,9 @@ For Schelling, [simulation.py](../src/mam_bench/simulations/schelling/simulation
 runs each world for the full horizon. Its
 [agents](../src/mam_bench/simulations/schelling/agents.py) choose actions.
 After settlement, [metrics.py](../src/mam_bench/simulations/schelling/metrics.py)
-projects the settled locations onto the type grid for satisfaction and homophily.
+counts neighbors and computes satisfaction once for the settled grid.
+Ordinary agents reuse those counts while consulting the live Board for
+vacancy claims. Homophily still excludes the fixed replacement identities.
 The [result](../src/mam_bench/simulations/schelling/results.py) calculates the
 signed time-mean score.
 
@@ -38,21 +46,24 @@ each phase before measuring participation. Every world runs to `max_steps`.
 Its [result](../src/mam_bench/simulations/civil_violence/results.py) calculates the
 signed time-mean participation score through the `score` property.
 
-Both use [sessions.py](../src/mam_bench/sessions.py) for individual model turns,
-private history/workspaces, and communication. Instructions carry identity, goal,
-and standing rules; user inputs contain changing JSON observations. The simulations
-own ordinary decision policies, role actions and scores. [scheduling.py](../src/mam_bench/scheduling.py)
-shares cohort ordering, concurrent admission, failure cleanup, and
-addressed random streams. [artifacts.py](../src/mam_bench/artifacts.py) writes supplied
-simulation records. The runner retains case
-results, and `BenchmarkResult.total_score` sums their scores.
+Both simulations give [scheduling.py](../src/mam_bench/scheduling.py) two
+cohorts. It shuffles each with an independent seeded stream, launches the
+whole selected cohort, joins it, then runs the remaining ordinary agents.
+The reference world uses ordinary policies for both cohorts. The controlled
+world runs the selected identities through [AgentSessions](../src/mam_bench/sessions.py).
+Each session opens a Board turn for its identity. A failed turn cancels and
+joins its peers before the error propagates. The simulations own role actions,
+ordinary policies and scoring. [Artifacts](../src/mam_bench/artifacts.py)
+retain the case results, and `BenchmarkResult.total_score` sums the scores.
 
-A cohort starts after all [workspaces](../src/mam_bench/sandboxes.py) report
-ready. Each Freehand `run_turn` runs in a worker thread. Its only tool dispatches
+The shared deadline starts after all [workspaces](../src/mam_bench/sandboxes.py) report
+ready. Each session combines standing instructions with a new JSON observation.
+Each Freehand `run_turn` runs in a worker thread. Its only tool dispatches
 to [the guest process](../src/mam_bench/guest.py) over Modal stdio. The guest
 runs a loopback relay with a fresh token per turn. The host binds the pipe to
 the simulation identity and serves the [SwarmChat API](../src/mam_bench/communication.py)
-against a per-world store. Only user operations are available. A separate
+against a per-world store. SwarmChat applies read receipts when scripts
+acknowledge reads. Only user operations are available. A separate
 reader keeps servicing scripts during inference and cancels pending waits on
 end or expiry. The private sandbox persists across turns. Chat, observations
 and command results are recorded independently of Freehand transcript edits.

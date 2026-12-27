@@ -1,138 +1,248 @@
-import os
-import tempfile
-import unittest
-from pathlib import Path
-from unittest.mock import patch
+"""Offline HTTP at the native Freehand transports, including real provider parsing."""
 
+import json
+import os
+from unittest.mock import patch
+from urllib.request import Request
+
+import anthropic
 import httpx2 as httpx
-from anthropic import AsyncAnthropic
-from freehand.runtime.agent import Agent
-from openai import AsyncOpenAI
 
 from mam_bench.artifacts import ArtifactWriter
-from mam_bench.config import AgentSettings, ModelSelection
+from mam_bench.config import BenchmarkSettings, FreehandSettings, ModelSelection
 from mam_bench.diagnostics import ExecutionFailure
-from mam_bench.model_setup import probe_request, resolve_model_setup
-from mam_bench.runtime import Model, create_model
+from mam_bench.model_setup import resolve_model_setup
+from mam_bench.runtime import CaseRuntime, Model
+from mam_bench.simulations.schelling.simulation import SchellingSim
+from support import (
+    Reply,
+    SandboxTestCase,
+    records,
+    reply,
+    schelling,
+    scripted,
+    selection,
+    served_model,
+)
 
 
-class ProviderTests(unittest.IsolatedAsyncioTestCase):
-    @patch.dict(os.environ, OPENROUTER_API_KEY="offline")
-    async def test_freehand_request_has_only_bash_and_preserves_pinned_route(self) -> None:
-        model = create_model(
-            ModelSelection(
-                runtime="openrouter",
-                model="vendor/m",
-                provider="route",
-                settings=AgentSettings(reasoning_effort="high", max_completion_tokens=512),
-            )
-        )
-        self.addAsyncCleanup(model.client.close)
-        with tempfile.TemporaryDirectory() as root:
-            agent = Agent(Path(root))
-            model.configure(agent, 8192)
-            request = model.body(agent)
-            self.assertEqual([t["function"]["name"] for t in request["tools"]], ["bash"])
-            self.assertEqual(
-                request["provider"],
-                dict(only=["route"], allow_fallbacks=False, require_parameters=True),
-            )
-            self.assertEqual(request["reasoning"], {"effort": "high"})
-            self.assertEqual(request["max_tokens"], 512)
-
-    async def test_provider_requests_and_usage_at_http_boundary(self) -> None:
-        for runtime, name, path in [
-            ("openai", "gpt-4.1-mini", "/v1/responses"),
-            ("anthropic", "claude-sonnet-4-5", "/v1/messages"),
-            ("vllm", "Qwen3.8-27B", "/v1/chat/completions"),
-            ("openrouter", "vendor/m", "/v1/chat/completions"),
-        ]:
-            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as root:
-                requests = []
-
-                def respond(request: httpx.Request, requests: list = requests) -> httpx.Response:
-                    requests.append(request)
-                    return httpx.Response(
-                        200,
-                        json={
-                            "usage": {
-                                "input_tokens": 12,
-                                "output_tokens": 4,
-                                "prompt_tokens": 12,
-                                "completion_tokens": 4,
-                                "cost": 0.03,
-                            },
-                            "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
-                            "content": [{"type": "text", "text": "OK"}],
-                            "stop_reason": "end_turn",
-                            "status": "completed",
-                            "output": [
-                                {
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "content": [{"type": "output_text", "text": "OK"}],
-                                }
-                            ],
-                        },
-                    )
-
-                selection = ModelSelection.model_validate(
-                    {
-                        "runtime": runtime,
-                        "model": name,
-                        "settings": {
-                            "max_completion_tokens": 16,
-                            "run_output_tokens": 18,
-                            "reasoning_effort": "none",
-                        }
-                        if runtime == "vllm"
-                        else {"max_completion_tokens": 16, "run_output_tokens": 18},
-                        **({"provider": "vendor"} if runtime == "openrouter" else {}),
-                        **({"base_url": "https://unit.test/v1"} if runtime == "vllm" else {}),
-                    }
-                )
-                client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-                sdk = (
-                    AsyncAnthropic(
-                        api_key="offline", http_client=client, base_url="https://unit.test"
-                    )
-                    if runtime == "anthropic"
-                    else AsyncOpenAI(
-                        api_key="offline", http_client=client, base_url="https://unit.test/v1"
-                    )
-                )
-                async with sdk:
-                    model = Model(selection, sdk)
-                    ledger = ArtifactWriter(Path(root) / "run")
-                    model.track(ledger)
-                    agent = Agent(Path(root))
-                    model.configure(agent, 16384)
-                    agent.prompt = "Test"
-                    agent.items = [model.provider.user([{"type": "input_text", "text": "Go"}])]
-                    body = model.body(agent)
-                    result = await model.request(body)
-                    self.assertEqual(requests[0].url.path, path)
-                    self.assertEqual(result["usage"]["output_tokens"], 4)
-                    self.assertEqual(model.provider.digest(result)[2], "OK")
-                    if runtime == "vllm":
-                        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
-                    resumed = Model(selection, sdk)
-                    resumed.track(ledger)
-                    with self.assertRaises(ExecutionFailure) as failure:
-                        await resumed.request(body)
-                    self.assertEqual(failure.exception.kind, "budget")
-                    self.assertEqual(len(requests), 1)
-
-    async def test_rejected_probe_is_infrastructure_failure(self) -> None:
-        def respond(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(400, json={"error": {"message": "unsupported effort"}})
-
-        selected = ModelSelection(runtime="openai", model="gpt-4.1-mini")
-        setup = await resolve_model_setup(selected)
-        async with AsyncOpenAI(
-            api_key="offline", http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
-        ) as client:
+class ProviderTests(SandboxTestCase):
+    async def test_probe_rejects_provider_refusal_before_cases(self) -> None:
+        with served_model(), scripted(fail_when="Reply with OK.") as sent:
+            model = Model(await resolve_model_setup(selection()))
             with self.assertRaises(ExecutionFailure) as failed:
-                await probe_request(Model(setup.selection, client), setup.selection.settings)
+                await model.probe(self.root / "probe")
             self.assertEqual(failed.exception.kind, "provider_probe")
-            self.assertIn("unsupported effort", str(failed.exception))
+            self.assertIn("overload", str(failed.exception))
+            self.assertEqual(len(sent), 1)
+
+    async def test_openrouter_incomplete_json_retries_and_preserves_budget(self) -> None:
+        selected = selection().model_copy(
+            update={
+                "freehand": FreehandSettings(max_output_tokens=16),
+                "benchmark": BenchmarkSettings(run_output_tokens=35),
+            }
+        )
+        writer = ArtifactWriter(self.root / "run")
+        replies = [
+            reply({"choices": [{"message": {"content": "unfinished"}}]}),
+            reply(
+                {
+                    "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
+                    "usage": {"completion_tokens": 4},
+                }
+            ),
+        ]
+        with (
+            served_model(),
+            patch("urllib.request.OpenerDirector.open", side_effect=replies) as send,
+        ):
+            setup = await resolve_model_setup(selected)
+            await Model(setup, writer).probe(self.root / "probe")
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(
+                sum(row["tokens"] for row in records(writer.directory / "budget.jsonl")), 20
+            )
+            with self.assertRaises(ExecutionFailure) as failure:
+                await Model(setup, writer).probe(self.root / "resume")
+            self.assertEqual(failure.exception.kind, "budget")
+            self.assertEqual(send.call_count, 2)
+
+    async def test_probe_uses_discovered_route_and_retains_reservation_without_usage(self) -> None:
+        writer = ArtifactWriter(self.root / "run")
+        with (
+            served_model(),
+            patch.dict(os.environ, OPENROUTER_BASE_URL="https://openrouter.ai/api/v1"),
+        ):
+            setup = await resolve_model_setup(selection())
+        self.assertNotIn("router", setup.model_dump())
+        self.assertNotIn("offline-test-key", setup.model_dump_json())
+
+        def respond(request: Request, **_: object) -> Reply:
+            self.assertEqual(request.full_url, "https://openrouter.ai/api/v1/chat/completions")
+            self.assertEqual(request.get_header("Authorization"), "Bearer offline-test-key")
+            return reply({"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]})
+
+        with (
+            patch.dict(
+                os.environ,
+                OPENROUTER_API_KEY="other-test-key",
+                OPENROUTER_BASE_URL="https://other.test/v1",
+            ),
+            patch("urllib.request.OpenerDirector.open", side_effect=respond),
+        ):
+            await Model(setup, writer).probe(self.root / "probe")
+        self.assertEqual(records(writer.directory / "budget.jsonl"), [{"tokens": 260_000}])
+
+    async def test_openrouter_choice_error_preserves_non_retryable_provider_code(self) -> None:
+        choice = {
+            "message": {},
+            "finish_reason": "error",
+            "error": {"code": "invalid_request_error", "message": "unsupported option"},
+        }
+        with (
+            served_model(),
+            patch(
+                "urllib.request.OpenerDirector.open",
+                side_effect=[
+                    reply({"choices": [choice]}),
+                    AssertionError("retried invalid request"),
+                ],
+            ) as send,
+        ):
+            model = Model(await resolve_model_setup(selection()))
+            with self.assertRaisesRegex(ExecutionFailure, "unsupported option") as failure:
+                await model.probe(self.root / "probe")
+            self.assertEqual(failure.exception.kind, "provider_probe")
+            self.assertEqual(send.call_count, 1)
+
+    async def test_native_openai_responses_runs_bash(self) -> None:
+        def respond(request: Request, **_: object) -> Reply:
+            self.assertEqual(request.full_url, "https://api.openai.com/v1/responses")
+            assert isinstance(request.data, bytes)
+            body = json.loads(request.data)
+            self.assertEqual(body["max_output_tokens"], 512)
+            self.assertEqual(body["reasoning"]["effort"], "low")
+            self.assertEqual([tool["name"] for tool in body["tools"]], ["bash"])
+            return reply(
+                {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "test",
+                            "name": "bash",
+                            "arguments": json.dumps({"command": "mam end"}),
+                        }
+                    ],
+                    "usage": {"input_tokens": 12, "output_tokens": 4},
+                }
+            )
+
+        selected = ModelSelection(
+            runtime="openai",
+            model="gpt-5",
+            freehand=FreehandSettings(max_output_tokens=512, reasoning_effort="low"),
+        )
+        with (
+            patch.dict(os.environ, OPENAI_API_KEY="offline"),
+            patch("urllib.request.OpenerDirector.open", side_effect=respond),
+        ):
+            await self.play_one_step(selected)
+
+    async def test_native_anthropic_messages_runs_bash(self) -> None:
+        def respond(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/v1/messages")
+            body = json.loads(request.content)
+            self.assertEqual(body["max_tokens"], 512)
+            self.assertNotIn("thinking", body)
+            self.assertEqual([tool["name"] for tool in body["tools"]], ["bash"])
+            events = [
+                (
+                    "message_start",
+                    {
+                        "message": {
+                            "type": "message",
+                            "id": "m",
+                            "role": "assistant",
+                            "content": [],
+                            "model": "claude-haiku-4-5",
+                            "stop_reason": None,
+                            "usage": {
+                                "input_tokens": 10,
+                                "output_tokens": 0,
+                                "cache_read_input_tokens": 2,
+                            },
+                        }
+                    },
+                ),
+                (
+                    "content_block_start",
+                    {
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tool",
+                            "name": "bash",
+                            "input": {},
+                        },
+                    },
+                ),
+                (
+                    "content_block_delta",
+                    {
+                        "index": 0,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": json.dumps({"command": "mam end"}),
+                        },
+                    },
+                ),
+                ("content_block_stop", {"index": 0}),
+                (
+                    "message_delta",
+                    {
+                        "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                        "usage": {"output_tokens": 4},
+                    },
+                ),
+                ("message_stop", {}),
+            ]
+            stream = "".join(
+                f"event: {name}\ndata: {json.dumps(dict(type=name, **value))}\n\n"
+                for name, value in events
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
+
+        selected = ModelSelection(
+            runtime="anthropic",
+            model="claude-haiku-4-5",
+            freehand=FreehandSettings(max_output_tokens=512),
+        )
+        with (
+            patch.dict(os.environ, ANTHROPIC_API_KEY="offline"),
+            anthropic.Anthropic(
+                api_key="offline",
+                base_url="https://unit.test",
+                http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+            ) as client,
+            patch("anthropic.Anthropic", return_value=client),
+        ):
+            await self.play_one_step(selected)
+        with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+            await resolve_model_setup(
+                selected.model_copy(update={"freehand": FreehandSettings(reasoning_effort="high")})
+            )
+
+    async def play_one_step(self, selected: ModelSelection) -> None:
+        writer = ArtifactWriter(self.root / "case")
+        model = Model(await resolve_model_setup(selected))
+        await SchellingSim(schelling(max_steps=1, controlled_agent_count=2)).evaluate(
+            CaseRuntime(model=model, writer=writer)
+        )
+        turns = records(writer.directory / "turns.jsonl")
+        self.assertEqual(len(turns), 2)
+        for turn in turns:
+            self.assertEqual(turn["reason"], "end")
+            self.assertEqual(turn["usage"]["output_tokens"], 4)
+            self.assertEqual(turn["usage"]["input_tokens"], 12)

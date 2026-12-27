@@ -1,6 +1,5 @@
 """Binary Cascade phase rules, simulation-owned scheduling and paired evaluation."""
 
-from dataclasses import asdict
 from itertools import chain
 
 import numpy as np
@@ -14,7 +13,9 @@ from mam_bench.sessions import AgentSessions
 from .agents import (
     CitizenAction,
     ModelCitizenAgent,
+    ModelControlledAgent,
     ModelPoliceAgent,
+    OrdinaryAgent,
     OrdinaryCitizenAgent,
     OrdinaryPoliceAgent,
     PoliceAction,
@@ -39,9 +40,9 @@ class CivilViolenceSim:
         )
         self.citizens = {
             i: Citizen(
-                i,
-                positions[i],
-                float(
+                agent_id=i,
+                location=positions[i],
+                private_preference=float(
                     self.rng.normal(
                         settings.private_preference_mean, settings.private_preference_std
                     )
@@ -50,7 +51,7 @@ class CivilViolenceSim:
             for i in range(settings.citizen_count)
         }
         self.police = {
-            i: Police(i, positions[i])
+            i: Police(agent_id=i, location=positions[i])
             for i in range(settings.citizen_count, settings.citizen_count + settings.police_count)
         }
         self.board = Board(settings.board_size, chain(self.citizens.values(), self.police.values()))
@@ -73,7 +74,13 @@ class CivilViolenceSim:
         for i in self.police:
             agent_type = ModelPoliceAgent if i in self.controlled_agent_ids else OrdinaryPoliceAgent
             self.agents[i] = agent_type(self, i)
-        self.sessions = AgentSessions(runtime) if runtime else None
+        self.sessions = (
+            AgentSessions(
+                runtime, (a for a in self.agents.values() if isinstance(a, ModelControlledAgent))
+            )
+            if runtime
+            else None
+        )
         self.reference_participation: tuple[float, ...] | None = None
         self.steps = 0
         # Participation before this step's jail releases; a citizen observation compares it
@@ -105,8 +112,8 @@ class CivilViolenceSim:
     def snapshot(self) -> dict[str, object]:
         return {
             "step": self.steps,
-            "citizens": [asdict(c) for c in self.citizens.values()],
-            "police": [asdict(p) for p in self.police.values()],
+            "citizens": [c.model_dump() for c in self.citizens.values()],
+            "police": [p.model_dump() for p in self.police.values()],
             "participation": self.participation,
         }
 
@@ -209,8 +216,9 @@ class CivilViolenceSim:
 
     async def _act(self, agent_id: int) -> None:
         with self.board.turn(agent_id):
-            action = await self.agents[agent_id].choose_action()
-            # Ordinary proposals arrive whole. Model commitments already stand.
+            agent = self.agents[agent_id]
+            assert isinstance(agent, OrdinaryAgent)
+            action = agent.propose_action()
             if isinstance(action, CitizenAction):
                 self._reserve_citizen_action(agent_id, action.active, action.destination)
             elif isinstance(action, PoliceAction):
@@ -218,18 +226,13 @@ class CivilViolenceSim:
 
     async def _phase_turns(self, eligible: tuple[int, ...], phase: str) -> None:
         selected = set(self.replacement_ids)
-        if self.sessions and phase == self.settings.controlled_role:
-            players = (self.agents[i] for i in eligible if i in selected)
-            await self.sessions.begin(
-                (a for a in players if isinstance(a, (ModelCitizenAgent, ModelPoliceAgent))),
-                self.steps + 1,
-            )
         await self.scheduler.run(
             step=self.steps,
             phase=phase,
             selected=(i for i in eligible if i in selected),
             ordinary=(i for i in eligible if i not in selected),
             act=self._act,
+            sessions=self.sessions if phase == self.settings.controlled_role else None,
         )
 
     async def step(self) -> None:

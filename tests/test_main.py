@@ -6,15 +6,11 @@ import json
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import main
 import yaml
 
-from mam_bench.config import BenchmarkConfig
-from mam_bench.diagnostics import ExecutionFailure
-from mam_bench.runner import BenchmarkRunner
-from mam_bench.runtime import Model
 from support import (
     SandboxTestCase,
     civil,
@@ -53,17 +49,11 @@ class MainTests(SandboxTestCase):
         ]
 
     def test_cli_prints_effective_cases_and_complete_total(self) -> None:
-        def runner(config: BenchmarkConfig, resume: Path | None = None) -> BenchmarkRunner:
-            return BenchmarkRunner(config, model_factory=lambda _: scripted(), resume=resume)
-
         with tempfile.TemporaryDirectory() as directory:
             args = self.files(Path(directory))
             output, errors = io.StringIO(), io.StringIO()
             with (
-                patch(
-                    "main.BenchmarkRunner",
-                    side_effect=runner,
-                ),
+                scripted(),
                 contextlib.redirect_stdout(output),
                 contextlib.redirect_stderr(errors),
             ):
@@ -128,19 +118,14 @@ class MainTests(SandboxTestCase):
             self.assertIn("cases.1.civil-violence.board_size", errors.getvalue())
             self.assertFalse((root / "results").exists())
 
-    def cli(self, arguments: list[str], script: Callable[[], Model]) -> tuple[int, str, str]:
+    def cli(
+        self, arguments: list[str], script: Callable[[], contextlib.AbstractContextManager]
+    ) -> tuple[int, str, str]:
         """Run the CLI with a scripted model; return its exit code, stdout and stderr."""
-
-        def runner(config: BenchmarkConfig, resume: Path | None = None) -> BenchmarkRunner:
-            return BenchmarkRunner(
-                config,
-                model_factory=lambda _: script(),
-                resume=resume,
-            )
 
         output, errors = io.StringIO(), io.StringIO()
         with (
-            patch("main.BenchmarkRunner", side_effect=runner),
+            script(),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(errors),
         ):
@@ -231,18 +216,9 @@ COMMIT_B = {"commit": "b" * 40, "dirty": False}
 stay = scripted
 
 
-def overloaded_in_case_2() -> Model:
-    model = scripted()
-    request = model.request
-
-    async def overloaded(body: dict) -> dict:
-        if "current_participation" in str(body):
-            raise ExecutionFailure("provider", "overload")
-        return await request(body)
-
-    model.request = AsyncMock(side_effect=overloaded)
-    return model
+def overloaded_in_case_2() -> contextlib.AbstractContextManager:
+    return scripted(fail_when="current_participation")
 
 
-def text_destination() -> Model:
+def text_destination() -> contextlib.AbstractContextManager:
     return scripted("PLAIN")

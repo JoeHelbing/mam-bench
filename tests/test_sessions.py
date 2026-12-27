@@ -8,7 +8,7 @@ from support import SandboxTestCase, civil, records, schelling
 
 class SessionsTests(SandboxTestCase):
     async def test_end_closes_only_the_named_step(self) -> None:
-        runtime = self.runtime("mam end", "mam end")
+        runtime = await self.runtime("mam end", "mam end")
         await SchellingSim(schelling(max_steps=2, controlled_agent_count=2)).evaluate(runtime)
         events = records(self.root / "case" / "events.jsonl")
         requests = [e["body"]["messages"] for e in events if e["kind"] == "request"]
@@ -21,13 +21,17 @@ class SessionsTests(SandboxTestCase):
             self.assertIn("Step 2 is open", str(messages[-1]))
 
     async def test_read_before_end_reaches_the_next_model_input(self) -> None:
-        runtime = self.runtime(
+        runtime = await self.runtime(
             "swarmchat send general peer-note; mam end",
             "swarmchat read | head -c 800; mam move 8 8; mam end; echo too-late",
             "mam end",
         )
         await SchellingSim(schelling(max_steps=3, controlled_agent_count=2)).evaluate(runtime)
         events = records(self.root / "case" / "events.jsonl")
+        endings = [e for e in events if e.get("command") == ["end"] and e["step"] == 2]
+        self.assertEqual(len(endings), 2)
+        for end in endings:
+            self.assertIn("peer-note", end["closing_output"])
         requests = [e for e in events if e["kind"] == "request" and e["step"] == 3]
         self.assertEqual(len(requests), 2)
         for request in requests:
@@ -38,27 +42,26 @@ class SessionsTests(SandboxTestCase):
             self.assertNotIn("too-late", tools[-1])
             self.assertIn("Step 2 ended.", tools[-1])
 
-    async def test_unseen_post_stays_unread_until_delivered(self) -> None:
-        runtime = self.runtime(
+    async def test_script_reads_advance_even_when_output_is_redirected(self) -> None:
+        runtime = await self.runtime(
             "swarmchat send general unseen-post; mam end",
-            "swarmchat read >/dev/null; mam end",
-            "swarmchat read; mam end",
-            "swarmchat read",
+            "swarmchat read >/dev/null; swarmchat wait --timeout 0.1; swarmchat notifications",
             "mam end",
         )
-        await SchellingSim(schelling(max_steps=4, controlled_agent_count=2)).evaluate(runtime)
+        await SchellingSim(schelling(max_steps=2, controlled_agent_count=2)).evaluate(runtime)
         events = records(self.root / "case" / "events.jsonl")
         reads = [e for e in events if e.get("method") == "read"]
-        self.assertEqual(len(reads), 6)
+        self.assertEqual(len(reads), 2)
         for e in reads:
-            self.assertEqual("unseen-post" in e["body"], e["step"] in (2, 3))
-        for e in events:
-            if e["kind"] == "request":
-                tools = [m["content"] for m in e["body"]["messages"] if m["role"] == "tool"]
-                self.assertEqual("unseen-post" in str(tools), e["step"] == 4)
+            self.assertIn("unseen-post", e["body"])
+        results = [e["output"] for e in events if e["kind"] == "result" and e["step"] == 2]
+        self.assertEqual(len(results), 2)
+        for output in results:
+            self.assertIn("Nothing new.", output)
+            self.assertNotIn("unseen-post", output)
 
-    async def test_file_receipt_needs_attachment_details_in_model_input(self) -> None:
-        runtime = self.runtime(
+    async def test_receipt_advances_even_if_script_only_prints_attachment_message_id(self) -> None:
+        runtime = await self.runtime(
             "echo payload > note; swarmchat send general --attach note; mam end",
             "swarmchat read | awk 'NR == 2 {print $1}'",
             "swarmchat read --json",
@@ -74,8 +77,8 @@ class SessionsTests(SandboxTestCase):
             results = [e["output"] for e in own if e["kind"] == "result" and e["step"] == 2]
             self.assertEqual(results[0].splitlines()[0], post["id"])
             self.assertNotIn(post["attachments"][0]["id"], results[0])
-            self.assertEqual([len(page) for page in reads], [1, 1, 0])
-            self.assertIn(post["attachments"][0]["id"], results[1])
+            self.assertEqual([len(page) for page in reads], [1, 0, 0])
+            self.assertNotIn(post["attachments"][0]["id"], results[1])
 
     async def test_shared_move_syntax_help_bounds_and_retry(self) -> None:
         for world, size, col in (
@@ -83,7 +86,7 @@ class SessionsTests(SandboxTestCase):
             (CivilViolenceSim(civil(board_size=10, max_steps=1)), 10, 5),
         ):
             with self.subTest(size=size):
-                runtime = self.runtime(
+                runtime = await self.runtime(
                     "mam --help; mam move -1 0; mam move A 0; mam move 1; "
                     f"mam move 0 {size}; mam move 0 {col}; mam end",
                     path=self.root / str(size),
@@ -106,7 +109,7 @@ class SessionsTests(SandboxTestCase):
     async def test_private_move_and_end(self) -> None:
         settings = schelling(max_steps=1, controlled_agent_count=2)
         row, col = min(SchellingSim(settings).board.available)
-        runtime = self.runtime(
+        runtime = await self.runtime(
             f"mam move {row} {col}; mam move {row} {col}; mam observe",
             "swarmchat send '#general' hello; mam end; mam move 1 2",
         )
@@ -126,7 +129,7 @@ class SessionsTests(SandboxTestCase):
 
     async def test_deadline_stops_waiting_shell_and_preserves_messages(self) -> None:
         settings = schelling(max_steps=1, controlled_agent_count=2)
-        runtime = self.runtime(
+        runtime = await self.runtime(
             "swarmchat send '#general' before; sleep 20; mam end", timeout_seconds=1.5
         )
         async with asyncio.timeout(6):
@@ -139,7 +142,7 @@ class SessionsTests(SandboxTestCase):
         self.assertCountEqual(self.closed, self.sandboxes)
 
     async def test_background_end_interrupts_foreground_wait(self) -> None:
-        runtime = self.runtime("(sleep .15; mam end) & swarmchat wait --timeout 20; sleep 20")
+        runtime = await self.runtime("(sleep .15; mam end) & swarmchat wait --timeout 20; sleep 20")
         async with asyncio.timeout(5):
             await SchellingSim(schelling(max_steps=1, controlled_agent_count=2)).evaluate(runtime)
         self.assertEqual(
@@ -147,7 +150,7 @@ class SessionsTests(SandboxTestCase):
         )
 
     async def test_workspace_persists_but_background_access_expires(self) -> None:
-        runtime = self.runtime(
+        runtime = await self.runtime(
             "echo saved > note; (sleep .3; swarmchat send '#general' late) &",
             "mam end",
             "sleep .4; cat note; mam time",
@@ -161,7 +164,7 @@ class SessionsTests(SandboxTestCase):
         self.assertEqual(len(self.sandboxes), 2)
 
     async def test_unlimited_retries_and_host_history(self) -> None:
-        runtime = self.runtime(*(["false"] * 26), "echo distinct-result", "mam end")
+        runtime = await self.runtime(*(["false"] * 26), "echo distinct-result", "mam end")
         await SchellingSim(schelling(max_steps=1, controlled_agent_count=2)).evaluate(runtime)
         events = records(self.root / "case" / "events.jsonl")
         self.assertEqual(len([e for e in events if e["kind"] == "request"]), 56)
@@ -177,7 +180,7 @@ class SessionsTests(SandboxTestCase):
         )
 
     async def test_plain_text_keeps_citizen_activity_once(self) -> None:
-        runtime = self.runtime("mam activity active; mam activity inactive", "PLAIN")
+        runtime = await self.runtime("mam activity active; mam activity inactive", "PLAIN")
         await CivilViolenceSim(civil(max_steps=1)).evaluate(runtime)
         events = records(self.root / "case" / "events.jsonl")
         choices = [e for e in events if e.get("command") == ["activity", "inactive"]]
@@ -200,7 +203,7 @@ class SessionsTests(SandboxTestCase):
         )
         # All 16 officers are controlled. After the citizen phase, [2,6] is
         # active beside both vacancies. Each has a distinct fallback target.
-        runtime = self.runtime(
+        runtime = await self.runtime(
             "if mam move 1 6; then set -- 0 5; "
             "elif mam move 3 7; then set -- 2 8; else mam end; fi; "
             "mam observe; swarmchat send general seen; "
@@ -226,7 +229,7 @@ class SessionsTests(SandboxTestCase):
         self.assertEqual(sum(c["location"] is None for c in settled["citizens"]), 2)
 
     async def test_jailed_turn_only_allows_communication(self) -> None:
-        runtime = self.runtime(
+        runtime = await self.runtime(
             "mam move 0 1; mam activity active; swarmchat send '#general' here; mam end"
         )
         world = CivilViolenceSim(civil(max_steps=1), runtime=runtime)
@@ -248,12 +251,10 @@ class SessionsTests(SandboxTestCase):
         self.assertIsNone(world.citizens[jailed].location)
 
     async def test_provider_failure_closes_every_connection(self) -> None:
-        from unittest.mock import AsyncMock
 
         from mam_bench.diagnostics import ExecutionFailure
 
-        runtime = self.runtime()
-        runtime.model.request = AsyncMock(side_effect=ExecutionFailure("provider", "down"))
+        runtime = await self.runtime(fail_when="rendered_map")
         with self.assertRaises(ExecutionFailure) as error:
             await SchellingSim(schelling(max_steps=1)).evaluate(runtime)
         self.assertEqual(error.exception.kind, "provider")
@@ -261,24 +262,15 @@ class SessionsTests(SandboxTestCase):
         self.assertCountEqual(self.closed, self.sandboxes)
 
     async def test_background_command_can_end_during_inference(self) -> None:
-        from unittest.mock import AsyncMock
 
-        runtime = self.runtime("(sleep .2; mam end) &", timeout_seconds=1.5)
-        request = runtime.model.request
-
-        async def slow(body: dict) -> dict:
-            if any(m.get("role") == "tool" for m in body["messages"]):
-                await asyncio.sleep(10)
-            return await request(body)
-
-        runtime.model.request = AsyncMock(side_effect=slow)
+        runtime = await self.runtime("(sleep .2; mam end) &", timeout_seconds=1.5, delay_tool=0.6)
         await SchellingSim(schelling(max_steps=1, controlled_agent_count=2)).evaluate(runtime)
         self.assertEqual(
             [t["reason"] for t in records(self.root / "case" / "turns.jsonl")], ["end"] * 2
         )
 
     async def test_host_keeps_script_reads_and_edits_outside_model_history(self) -> None:
-        runtime = self.runtime(
+        runtime = await self.runtime(
             "echo payload > note; swarmchat send '#general' sample --attach note >/dev/null",
             "swarmchat read --search sample > /dev/null; echo visible; "
             """echo '{"items":[{"role":"user","content":"edited"}]}' > transcript.json""",
@@ -305,7 +297,7 @@ class SessionsTests(SandboxTestCase):
         settings = schelling(max_steps=1, controlled_agent_count=2)
         row, col = min(SchellingSim(settings).board.available)
         dest = row * settings.board_size + col
-        runtime = self.runtime(f"mam move {row} {col}; sleep 6; mam end", timeout_seconds=1.5)
+        runtime = await self.runtime(f"mam move {row} {col}; sleep 6; mam end", timeout_seconds=1.5)
         await SchellingSim(settings).evaluate(runtime)
         claims = [
             e
@@ -326,7 +318,7 @@ class SessionsTests(SandboxTestCase):
             ("police officer", "INCREASE"),
         ):
             with self.subTest(role=role):
-                runtime = self.runtime(
+                runtime = await self.runtime(
                     "swarmchat send general hello; mam end",
                     "swarmchat notifications; cat observation.json; echo; "
                     "python -c 'import json, observe; print(json.dumps(observe.observe()))'; "

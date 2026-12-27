@@ -3,20 +3,17 @@
 import json
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
 from mam_bench.artifacts import ArtifactWriter
-from mam_bench.config import AgentSettings, BenchmarkConfig, ModelSelection
+from mam_bench.config import BenchmarkConfig, FreehandSettings, RequestExtra
 from mam_bench.diagnostics import ExecutionFailure
-from mam_bench.model_setup import ResolvedModelSetup
 from mam_bench.qualification import FallbackLedger
 from mam_bench.runner import (
     BenchmarkRunFailure,
     BenchmarkRunner,
 )
-from mam_bench.runtime import Model
 from support import (
     SandboxTestCase,
     civil,
@@ -32,6 +29,7 @@ class RunnerTests(SandboxTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.enterContext(served_model())
+        self.requests = self.enterContext(scripted())
 
     async def test_complete_suite_order_fresh_case_state_and_saved_total(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -41,7 +39,7 @@ class RunnerTests(SandboxTestCase):
                 output_directory=Path(directory),
             )
             seen: list[str] = []
-            runner = BenchmarkRunner(config, model_factory=lambda _: scripted())
+            runner = BenchmarkRunner(config)
             result = await runner.run(on_case=lambda _, case: seen.append(case.config.simulation))
             self.assertEqual(seen, ["schelling", "civil-violence", "schelling"])
             self.assertAlmostEqual(result.cases[0].score, -result.cases[2].score)
@@ -59,7 +57,7 @@ class RunnerTests(SandboxTestCase):
                 for p in runner.output_directory.rglob("*")
                 if p.is_file()
             }
-            rerun = BenchmarkRunner(config, model_factory=lambda _: scripted())
+            rerun = BenchmarkRunner(config)
             again = await rerun.run()
             self.assertNotEqual(runner.output_directory, rerun.output_directory)
             self.assertEqual(result, again)
@@ -76,7 +74,7 @@ class RunnerTests(SandboxTestCase):
             config = BenchmarkConfig(
                 model=selection(), cases=(schelling(),), output_directory=Path(directory)
             )
-            runner = BenchmarkRunner(config, model_factory=lambda _: scripted())
+            runner = BenchmarkRunner(config)
             result = await runner.run()
             self.assertNotEqual(result.cases[0].score, 0)
             self.assertAlmostEqual(result.total_score, result.cases[0].score)
@@ -94,40 +92,40 @@ class RunnerTests(SandboxTestCase):
 
     async def test_preflight_records_effective_model_before_first_case(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            original = selection()
-            effective = original.model_copy(
-                update={"settings": AgentSettings(max_completion_tokens=512)}
+            model = selection().model_copy(
+                update={
+                    "freehand": FreehandSettings(
+                        max_output_tokens=512,
+                        request_extra=RequestExtra(temperature=0.4, tool_choice="auto"),
+                    )
+                }
             )
             config = BenchmarkConfig(
-                model=original,
-                cases=(schelling(max_steps=1),),
-                output_directory=Path(directory),
+                model=model, cases=(schelling(max_steps=1),), output_directory=Path(directory)
             )
-            seen: list[tuple[ModelSelection, int]] = []
-
-            def model_factory(setup: ResolvedModelSetup) -> Model:
-                seen.append((setup.selection, setup.context_window_tokens))
-                return scripted()
-
-            runner = BenchmarkRunner(config, model_factory=model_factory)
-            resolve = AsyncMock(
-                return_value=SimpleNamespace(
-                    selection=effective,
-                    context_window_tokens=16_384,
-                    metadata={"source": "test-endpoint", "reason": "smaller output limit"},
+            runner = BenchmarkRunner(config)
+            result = await runner.run()
+            self.assertEqual(result.model, model)
+            self.assertEqual(len(self.requests), 5)
+            for index, body in enumerate(self.requests):
+                self.assertEqual(body["max_tokens"], 512)
+                self.assertEqual(body["temperature"], 0.4)
+                self.assertEqual(
+                    body["provider"],
+                    {"only": ["vendor"], "require_parameters": True, "allow_fallbacks": False},
                 )
-            )
-            with patch("mam_bench.runner.resolve_model_setup", resolve):
-                result = await runner.run()
-            self.assertEqual(seen, [(effective, 16_384)])
-            self.assertEqual(result.model, effective)
+                self.assertEqual(body["reasoning"], {"effort": "high"})
+                if index:
+                    self.assertEqual(body["tool_choice"], "auto")
+                    self.assertEqual([tool["function"]["name"] for tool in body["tools"]], ["bash"])
+                else:
+                    self.assertNotIn("tool_choice", body)
             assert runner.output_directory is not None
             output = runner.output_directory
-            original_record = json.loads((output / "config.json").read_text())
-            self.assertIsNone(original_record["model"]["settings"]["max_completion_tokens"])
             record = json.loads((output / "effective-model.json").read_text())
-            self.assertEqual(record["model"]["settings"]["max_completion_tokens"], 512)
-            self.assertEqual(record["metadata"]["source"], "test-endpoint")
+            self.assertEqual(record["setup"]["freehand"]["max_output_tokens"], 512)
+            self.assertEqual(record["setup"]["freehand"]["reasoning_effort"], "high")
+            self.assertNotIn("offline-test-key", str(record))
             self.assertTrue((output / "cases/001/result.json").exists())
 
     async def test_failed_preflight_starts_no_case_or_model(self) -> None:
@@ -138,7 +136,6 @@ class RunnerTests(SandboxTestCase):
                     cases=(schelling(max_steps=1),),
                     output_directory=Path(directory),
                 ),
-                model_factory=lambda _: self.fail("preflight must precede model construction"),
             )
             with (
                 patch(
@@ -177,7 +174,6 @@ class RunnerTests(SandboxTestCase):
                 BenchmarkConfig(
                     model=selection(), cases=(schelling(),), output_directory=Path(directory)
                 ),
-                model_factory=lambda _: scripted(),
             )
             with (
                 patch.object(ArtifactWriter, "append", append),

@@ -66,8 +66,7 @@ mechanics.
 You need [uv](https://docs.astral.sh/uv/), Python 3.14, and access to a model
 service that supports tool calls. For direct API access, follow the
 [OpenAI benchmark guide](docs/native-openai.md) or
-[Anthropic benchmark guide](docs/native-anthropic.md). The quickstart below uses
-vLLM; an OpenRouter example follows it. Bring your own model and endpoint.
+[Anthropic benchmark guide](docs/native-anthropic.md). This quickstart uses OpenRouter.
 
 ```bash
 git clone https://github.com/JoeHelbing/mam-bench.git
@@ -77,13 +76,13 @@ uv sync --frozen
 ```
 
 For an evaluation, create `.scratch/model.yaml` (run `mkdir -p .scratch` first).
-The directory is Git-ignored. Replace the placeholders with a real model ID and
-endpoint; do not put credentials in YAML:
+The directory is Git-ignored. Select a model and its serving provider. Set
+`OPENROUTER_API_KEY` in the environment or `.env`. Keep credentials out of YAML.
 
 ```yaml
-runtime: vllm
-model: YOUR_MODEL_ID
-base_url: https://YOUR-ENDPOINT.example/v1
+runtime: openrouter
+model: anthropic/claude-haiku-5.5
+provider: anthropic
 ```
 
 Evaluations also require Modal credentials. Set `MODAL_TOKEN_ID` and
@@ -94,7 +93,7 @@ passing them into the agents' environments.
 Each controlled agent gets a private Modal sandbox for its simulation case.
 The default suite creates 16 sandboxes in each of six sequential cases, 96 in
 total. Case completion, failure, and cancellation trigger explicit cleanup.
-`settings.sandbox_timeout_seconds` defaults to 43,200 (12 hours) as a lifetime
+`benchmark.sandbox_timeout_seconds` defaults to 43,200 (12 hours) as a lifetime
 backstop; choose a longer value, up to 86,400, if one case needs more time.
 Sandbox startup is separate from the model-turn timeout.
 
@@ -106,7 +105,9 @@ git, ripgrep and [SwarmChat](https://github.com/Pranjal2041/swarmchat).
 Files persist for the case. Each controlled world starts with a fresh chat
 and a visible roster of simulation IDs in `#general`. Agents decide whether
 to read, wait, create channels, send DMs or exchange files. Chat never starts
-a turn. There is no shared filesystem.
+a turn. SwarmChat tracks what scripts read, including redirected output.
+Use a separate Bash call to read and respond before ending the step. There
+is no shared filesystem.
 
 | Command | Effect |
 | --- | --- |
@@ -118,51 +119,57 @@ a turn. There is no shared filesystem.
 | `mam time` | Read seconds left on the shared clock. |
 | `mam end` | End this agent's turn immediately. Accepted choices stand. |
 
-After all workspaces are ready, the cohort shares `settings.timeout_seconds`
+After all workspaces are ready, the cohort shares `benchmark.turn_timeout_seconds`
 (default 300). Rejected claims can be retried. There is no per-turn request or
 tool count limit. Plain text without a tool call or an expired deadline counts
 as a fallback. Missing decisions mean stay, unchanged activity, or no arrest.
 Jailed citizens can communicate and end their turns.
 
-The run reserves each request's output cap against `settings.run_output_tokens`
+The run reserves each request's output cap against `benchmark.run_output_tokens`
 (default 100 million), including probes and summaries. Reported usage releases
-the unused portion. This guard does not cap input tokens or dollar cost.
+the unused portion. When the request leaves the cap unset, the run reserves
+the discovered output ceiling or, if unknown, the serving context length.
+This guard does not cap input tokens or dollar cost.
 Measure deadlines and serving speed alongside scores. Keep these results
 separate from earlier harnesses until matched comparisons establish comparability.
 
 ### Provider settings
 
-Use the actual served model ID. `settings.reasoning_effort` is sent verbatim as the runtime's native effort
-(`none` disables thinking); the provider, not MAM-Bench, decides whether it is valid.
-Omitted sampling and reasoning settings use endpoint defaults, including for
-history summaries. For vLLM and OpenRouter, action and summary output caps default to one quarter of the
-discovered serving context, bounded by any reported provider output limit. For
-a 262,144-token context, the default is 65,536 output tokens per request. Override
-these with `settings.max_completion_tokens` and `settings.summary_completion_tokens`
-in the model YAML. MAM-Bench does not add a model-request seed; case seeds still
-control simulation randomness. Put desired request overrides under `settings`.
-Use `tool_choice: required` only when the provider supports forcing Bash.
-The old `strict_parameterless_tools` option has been retired.
-
-For local vLLM builds supporting repeated-pattern detection, add this at the
-top level of the model YAML for future runs:
+The three fields above are enough for OpenRouter. For more control, append
+either of these optional sections to the model file. These values illustrate
+explicit overrides. Choose values the selected model supports.
 
 ```yaml
-repetition_detection:
-  min_pattern_size: 16
-  max_pattern_size: 128
-  min_count: 8
+freehand:
+  reasoning_effort: low
+  max_output_tokens: 8192
+  request_extra:
+    tool_choice: auto
+benchmark:
+  turn_timeout_seconds: 300
+  run_output_tokens: 100000000
+  sandbox_timeout_seconds: 43200
 ```
 
-This stops consecutive repeated token patterns early; it does not change token
-probabilities. The policy applies to agent and summary requests and is retained
-in the run configuration. Omit it, or use `repetition_detection: null`, for a
-baseline or a server without this vLLM extension. The adapter retains a native
-repetition stop in response events.
-These thresholds are an initial policy, not a measured optimum.
+- Freehand defaults to `high` reasoning and no explicit output cap. Each
+  provider adapter translates those settings. Freehand also manages summaries
+  and can reduce their output allowance to fit the available context.
+- Only OpenRouter accepts `request_extra`. It allows `temperature`, `top_p`,
+  `top_k` and `tool_choice` (`auto` or `required`). Omit `tool_choice` to
+  leave it off the request. The startup probe and summaries have no tools.
+- Setup pins the selected OpenRouter provider and disables routing fallbacks.
+  It checks advertised constraints and uses the smallest reported context
+  and prompt limits among matching active routes. Missing context stops setup.
+  MAM-Bench enables Freehand compaction at 70% of that context.
+- Case seeds control simulation randomness. The benchmark adds no model
+  request seed. Check `effective-model.json` and the recorded requests when
+  comparing runs.
 
-For vLLM endpoints that require authentication, set `VLLM_API_KEY` in `.env`
-or the environment. Otherwise, leave it unset.
+The old `settings` block and direct vLLM configuration are retired. Move
+generation options under `freehand`, use one `max_output_tokens` instead of
+separate action and summary caps, and move run limits under `benchmark`.
+Rename `timeout_seconds` to `turn_timeout_seconds`. Start a new run when
+changing configuration formats.
 
 Run the shipped suite:
 
@@ -196,36 +203,8 @@ uv run --no-sync main.py --model .scratch/model.yaml \
 
 The [custom suite guide](docs/custom-test-suite.md) lists every allowed field.
 The shipped cases select `max_steps: 30`; custom cases can choose another
-positive integer in either simulation. For OpenRouter, select
-`runtime: openrouter` with `model` and `provider` in the model YAML, and set
-`OPENROUTER_API_KEY` in the environment or `.env`:
-
-```yaml
-runtime: openrouter
-model: meta/muse-spark-1.3-contributor
-provider: meta
-settings:
-  reasoning_effort: medium
-  tool_choice: auto
-```
-
-Meta's live Muse endpoint rejected `required` even though its metadata
-advertised support, so this example selects `auto` explicitly. Before the first
-case, setup discovers the selected provider's limits from OpenRouter endpoint
-metadata or the served vLLM model's `/v1/models` entry. Missing context metadata
-stops setup; context limits cannot be supplied in YAML. All selected OpenRouter
-routes must report context; the smallest context/prompt ceiling applies when
-routes differ. Larger served context remains available to the benchmark.
-
-Setup rejects request overrides that violate known constraints. Unknown parameter
-capabilities are left to the native provider and endpoint. Omitted generation
-settings remain unset; setup does not invent output reservations or silently
-reduce requested limits. Compaction, retained history, sandbox lifetime, and
-timeouts remain benchmark settings. Compaction uses the discovered context and
-the configured trigger fraction (default 70%); token estimates and unknown
-endpoint output defaults cannot guarantee that every request fits.
-Direct library callers supply discovered context to `CaseRuntime`. The run
-records requested settings and discovered serving facts separately. See [config.py](src/mam_bench/config.py) and
+positive integer in either simulation. For the configuration schema and
+provider discovery, see [config.py](src/mam_bench/config.py) and
 [model_setup.py](src/mam_bench/model_setup.py). If you use mise,
 `mise install` and `mise run setup` prepare the pinned project tools and
 dependencies.

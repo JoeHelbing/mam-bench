@@ -24,7 +24,7 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("hello", str(await call(3, "read", search="hello")))
         self.assertNotEqual((await chat.request(1, "add_user", b"{}"))["status"], 200)
 
-    async def test_read_confirms_the_displayed_version_only_after_model_success(self) -> None:
+    async def test_script_read_and_wait_ack_advance_without_inference(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
         chat = WorldChat(Path(directory), (1, 2))
         self.addCleanup(chat.store.close)
@@ -35,19 +35,13 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             return json.loads(result["body"])
 
         await call(1, "send", chat="#general", text="first")
-        for failed in (True, False):
-            post = (await call(2, "read", peek=True))["messages"][0]
-            await call(2, "mark_read", shown={post["chat"]: [post["seq"]]})
-            output = json.dumps(post)
-            if failed:
-                with self.assertRaises(TimeoutError), chat.delivery(2, [output]):
-                    raise TimeoutError
-                self.assertEqual((await call(2, "notifications", all=True))["unread"], 1)
-            else:
-                await call(1, "edit", id=post["id"], text="revised")
-                with chat.delivery(2, [output]):
-                    self.assertEqual((await call(2, "notifications", all=True))["unread"], 1)
-                self.assertEqual((await call(2, "notifications", all=True))["unread"], 0)
+        first = (await call(2, "read", peek=True))["messages"][0]
+        await call(2, "mark_read", shown={first["chat"]: [first["seq"]]})
+        self.assertEqual((await call(2, "wait", timeout=0, peek=True))["messages"], [])
+        await call(1, "send", chat="#general", text="second")
+        page = await call(2, "wait", timeout=0, peek=True)
+        self.assertEqual([m["text"] for m in page["messages"]], ["second"])
+        self.assertEqual((await call(2, "notifications", ack=page["positions"]))["unread"], 0)
 
     async def test_private_channel_thread_edit_and_binary_download(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())

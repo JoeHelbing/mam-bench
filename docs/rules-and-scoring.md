@@ -1,12 +1,10 @@
 # Rules and scores
 
-Model results describe the model as served: available context and omitted sampling
-and reasoning settings come from its endpoint. For vLLM and OpenRouter, action and history-summary output
-caps default to one quarter of the discovered serving context, bounded by any
-reported provider output limit; explicit YAML caps override these defaults.
-A server configuration change can therefore change results even when model YAML
-is identical. Run artifacts record requested settings, effective caps, and discovered
-limits; unreported endpoint defaults remain unknown.
+A score depends on the served model and its harness. Freehand supplies
+generation defaults, translates provider settings and summarizes long
+histories. Serving limits and endpoint defaults can vary even when the model
+YAML is identical. Compare requested settings, resolved Freehand settings,
+discovered limits and actual requests before comparing scores.
 
 Both worlds start from the same seed and use the same staged turn mechanism:
 selected replacement identities decide first, then the remaining ordinary agents.

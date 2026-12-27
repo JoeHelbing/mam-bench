@@ -1,8 +1,9 @@
 """Persistent citizen/security identities and their ordinary or model decisions."""
 
-from dataclasses import dataclass
 from math import exp
 from typing import TYPE_CHECKING
+
+from pydantic import BaseModel, ConfigDict
 
 from mam_bench.board import Coordinate, render_map
 from mam_bench.sessions import USAGE, Player, coordinates
@@ -14,14 +15,16 @@ if TYPE_CHECKING:
     from .simulation import CivilViolenceSim
 
 
-@dataclass(frozen=True)
-class CitizenAction:
+class CitizenAction(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     active: bool
     destination: Coordinate | None = None
 
 
-@dataclass(frozen=True)
-class PoliceAction:
+class PoliceAction(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     target_location: Coordinate | None = None
     destination: Coordinate | None = None
 
@@ -83,16 +86,10 @@ class SimulationAgent:
             else [],
         }
 
-    async def choose_action(self) -> Action:
-        raise NotImplementedError
-
 
 class OrdinaryAgent(SimulationAgent):
     def propose_action(self) -> Action:
         raise NotImplementedError
-
-    async def choose_action(self) -> Action:
-        return self.propose_action()
 
 
 class CitizenAgent(SimulationAgent):
@@ -128,7 +125,7 @@ class CitizenAgent(SimulationAgent):
         destination = (
             destinations[int(movement.integers(len(destinations)))] if destinations else None
         )
-        return CitizenAction(bool(active_choice), destination)
+        return CitizenAction(active=bool(active_choice), destination=destination)
 
     def observation(self) -> dict[str, object]:
         simulation = self.simulation
@@ -177,7 +174,7 @@ class PoliceAgent(SimulationAgent):
             else None
         )
         target_location = simulation.citizens[target_id].location if target_id is not None else None
-        return PoliceAction(target_location, destination)
+        return PoliceAction(target_location=target_location, destination=destination)
 
     def observation(self) -> dict[str, object]:
         simulation = self.simulation
@@ -216,11 +213,6 @@ class ModelControlledAgent(SimulationAgent, Player):
 
     def instructions(self) -> str:
         return _instructions(self)
-
-    async def choose_action(self) -> None:
-        sessions = self.simulation.sessions
-        assert sessions is not None
-        await sessions.run(self.agent_id)
 
 
 class ModelCitizenAgent(CitizenAgent, ModelControlledAgent):

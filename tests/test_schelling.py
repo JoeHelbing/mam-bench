@@ -8,8 +8,10 @@ from typing import cast
 
 import numpy as np
 
+from mam_bench.board import Board, Occupant
 from mam_bench.simulations import time_mean
 from mam_bench.simulations.schelling.agents import ModelControlledAgent, OrdinaryAgent
+from mam_bench.simulations.schelling.metrics import Metrics
 from mam_bench.simulations.schelling.results import EvaluationResult, Outcome
 from mam_bench.simulations.schelling.simulation import SchellingSim
 from support import SandboxTestCase, records, schelling
@@ -33,21 +35,30 @@ def quality(cells: list[int], places: set[int], kind: int) -> Fraction:
 class SchellingTests(SandboxTestCase):
     def test_satisfaction_at_float_thresholds_and_without_neighbors(self) -> None:
         neighbors = sorted(neighborhood(27, 8, 1))
-        for total in range(1, 9):
+        outside = sorted(set(range(64)) - set(neighbors) - {27})
+        for total in range(9):
             for same in range(total + 1):
-                share = same / total
+                # Place type A first, then type B. Fill unused slots outside the neighborhood.
+                locations = [
+                    27,
+                    *neighbors[:same],
+                    *outside[: 23 - same],
+                    *neighbors[same:total],
+                    *outside[23 - same : 47 - total],
+                ]
+                board = Board(
+                    8,
+                    (
+                        Occupant(agent_id=i, location=divmod(loc, 8))
+                        for i, loc in enumerate(locations)
+                    ),
+                )
+                share = same / total if total else 1.0
                 for tolerance in (share, float(np.nextafter(share, 1.0))):
-                    metrics = SchellingSim(schelling(tolerance=tolerance)).metrics
-                    metrics.cells.fill(0)
-                    metrics.cells.flat[27] = 1
-                    metrics.cells.flat[neighbors[:same]] = 1
-                    metrics.cells.flat[neighbors[same:total]] = 2
+                    metrics = Metrics(schelling(tolerance=tolerance), board)
                     with self.subTest(total=total, same=same, tolerance=tolerance):
-                        self.assertEqual(bool(metrics.satisfaction().flat[27]), share >= tolerance)
-        metrics = SchellingSim(schelling(tolerance=1.0)).metrics
-        metrics.cells.fill(0)
-        metrics.cells.flat[27] = 1
-        self.assertEqual(int(metrics.satisfaction().sum()), 1)
+                        self.assertEqual(bool(metrics.satisfied.flat[27]), share >= tolerance)
+                        self.assertFalse(metrics.satisfied[7, 7])
 
     async def test_high_tolerance_and_settled_world_keeps_stepping(self) -> None:
         sim = SchellingSim(schelling(tolerance=0.999999999))
@@ -108,44 +119,41 @@ class SchellingTests(SandboxTestCase):
                 self.assertEqual(len(set(expected)), settings.agent_count)
                 self.assertEqual(before["agent_locations"], positions)
 
-    async def test_ordinary_replacements_match_reference_at_any_concurrency(self) -> None:
-        for concurrency in (1, None):
-            with self.subTest(concurrency=concurrency), tempfile.TemporaryDirectory() as directory:
-                settings = schelling(max_steps=5)
-                resources = self.runtime(path=Path(directory) / "case")
-                ordinary = SchellingSim(settings)
-                controlled = SchellingSim(settings, runtime=resources)
-                controlled.scheduler.concurrency = concurrency
-                # Replace only decision policies; retain the real controlled scheduling path.
-                controlled.agents = tuple(
-                    OrdinaryAgent(controlled, identity)
-                    if identity in controlled.controlled_agent_ids
-                    else agent
-                    for identity, agent in enumerate(controlled.agents)
-                )
-                reference = await ordinary.run(resources.writer, "ordinary")
-                intervention = await controlled.run(resources.writer, "controlled")
-                before = records(resources.writer.directory / "ordinary.jsonl")
-                after = records(resources.writer.directory / "controlled.jsonl")
-                self.assertEqual(after[: len(before)], before)
-                for state in after[len(before) :]:
-                    self.assertEqual(state["agent_locations"], before[-1]["agent_locations"])
-                result = EvaluationResult(
-                    config=settings,
-                    controlled_agent_ids=settings.controlled_agent_ids,
-                    scored_agent_ids=tuple(
-                        i
-                        for i in range(settings.agent_count)
-                        if i not in settings.controlled_agent_ids
-                    ),
-                    reference=reference,
-                    controlled=intervention,
-                )
-                self.assertEqual(result.score, 0)
+    async def test_ordinary_replacements_match_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = schelling(max_steps=5)
+            resources = await self.runtime(path=Path(directory) / "case")
+            ordinary = SchellingSim(settings)
+            controlled = SchellingSim(settings, runtime=resources)
+            controlled.sessions = None
+            # Replace only decision policies; retain the real controlled scheduling path.
+            controlled.agents = tuple(
+                OrdinaryAgent(controlled, identity)
+                if identity in controlled.controlled_agent_ids
+                else agent
+                for identity, agent in enumerate(controlled.agents)
+            )
+            reference = await ordinary.run(resources.writer, "ordinary")
+            intervention = await controlled.run(resources.writer, "controlled")
+            before = records(resources.writer.directory / "ordinary.jsonl")
+            after = records(resources.writer.directory / "controlled.jsonl")
+            self.assertEqual(after[: len(before)], before)
+            for state in after[len(before) :]:
+                self.assertEqual(state["agent_locations"], before[-1]["agent_locations"])
+            result = EvaluationResult(
+                config=settings,
+                controlled_agent_ids=settings.controlled_agent_ids,
+                scored_agent_ids=tuple(
+                    i for i in range(settings.agent_count) if i not in settings.controlled_agent_ids
+                ),
+                reference=reference,
+                controlled=intervention,
+            )
+            self.assertEqual(result.score, 0)
 
     async def test_paired_worlds_artifacts_and_independent_score_replay(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            resources = self.runtime(path=Path(directory) / "case")
+            resources = await self.runtime(path=Path(directory) / "case")
             result = await SchellingSim(schelling()).evaluate(resources)
             ordinary = records(resources.writer.directory / "ordinary.jsonl")
             controlled = records(resources.writer.directory / "controlled.jsonl")
@@ -243,9 +251,11 @@ class SchellingTests(SandboxTestCase):
                 )
                 self.assertAlmostEqual(result.score, direction * expected)
 
-    def test_schelling_observation_groups_visible_cells_and_renders_wraparound(self) -> None:
+    async def test_schelling_observation_groups_visible_cells_and_renders_wraparound(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            sim = SchellingSim(schelling(), runtime=self.runtime(path=Path(directory) / "case"))
+            sim = SchellingSim(
+                schelling(), runtime=await self.runtime(path=Path(directory) / "case")
+            )
             first = sim.agents[0]
             assert isinstance(first, ModelControlledAgent)
             view = first.observation()
@@ -295,7 +305,7 @@ class SchellingTests(SandboxTestCase):
             ("settled", schelling(tolerance=0.0, max_steps=3)),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
-                resources = self.runtime(path=Path(directory) / "case")
+                resources = await self.runtime(path=Path(directory) / "case")
                 result = await SchellingSim(settings).evaluate(resources)
                 events = records(resources.writer.directory / "events.jsonl")
                 seen = {e["step"]: e["snapshot"] for e in events if e["kind"] == "start"}

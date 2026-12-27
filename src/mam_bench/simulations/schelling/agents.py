@@ -27,20 +27,17 @@ class SimulationAgent:
     def agent_type(self) -> int:
         return int(self.simulation.metrics.types[self.agent_id])
 
-    async def choose_action(self) -> Coordinate | None:
-        raise NotImplementedError
-
 
 class OrdinaryAgent(SimulationAgent):
     def improving_destinations(self) -> NDArray[np.int64]:
         metrics = self.simulation.metrics
-        if metrics.satisfaction().flat[self.position]:
+        if metrics.satisfied.flat[self.position]:
             return np.array([], dtype=np.int64)
         radius = self.simulation.settings.vision_radius
         size = self.board.size
         vacancies = self.board.flat_vacancies()
         candidates = vacancies[self.board.distances(self.position, vacancies) <= radius]
-        a, b = metrics.neighbor_counts()
+        a, b = metrics.neighbor_counts
         current_a, current_b = int(a.flat[self.position]), int(b.flat[self.position])
         current_total = current_a + current_b
         current_same = current_a if self.agent_type == 1 else current_b
@@ -76,9 +73,6 @@ class OrdinaryAgent(SimulationAgent):
         )
         destination = int(nearest[0] if len(nearest) == 1 else rng.choice(nearest))
         return divmod(destination, self.board.size)
-
-    async def choose_action(self) -> Coordinate | None:
-        return self.propose_action()
 
 
 def _type_label(agent_type: int) -> str:
@@ -193,8 +187,3 @@ class ModelControlledAgent(SimulationAgent, Player):
             "empty_locations_in_view": empty_locations,
             "rendered_map": render_map((row, column), radius, size, symbols),
         }
-
-    async def choose_action(self) -> None:
-        sessions = self.simulation.sessions
-        assert sessions is not None
-        await sessions.run(self.agent_id)

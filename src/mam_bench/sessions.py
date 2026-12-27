@@ -5,19 +5,18 @@ import base64
 import json
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AsyncExitStack
 from contextvars import copy_context
 from time import monotonic, time
 from typing import Any, Protocol
 
-from freehand.runtime.agent import Agent, Cancelled
+from freehand.runtime.agent import Cancelled
 from modal import Sandbox
 
 from mam_bench.board import Board, Coordinate
 from mam_bench.communication import WorldChat
-from mam_bench.runtime import CaseRuntime, tool_outputs
+from mam_bench.runtime import CaseRuntime, RunAgent
 from mam_bench.sandboxes import Channel, connect, new_workspace, terminate
-from mam_bench.telemetry import current_meter
 
 USAGE = "mam observe | mam move ROW COL | mam time | mam end"
 
@@ -70,16 +69,15 @@ class Player(Protocol):
         raise ValueError(self.usage)
 
 
-class Session(Agent):
-    """Run upstream run_turn off the event loop. Only these two calls cross back."""
+class Session(RunAgent):
+    """Run Freehand on a worker and bridge Bash to the event loop."""
 
     def __init__(self, runtime: CaseRuntime, player: Player, chat: WorldChat) -> None:
-        super().__init__(runtime.writer.directory / "agents" / str(player.agent_id))
+        super().__init__(runtime.model, runtime.writer.directory / "agents" / str(player.agent_id))
         self.runtime = runtime
         self.player = player
         self.chat = chat
         self.loop = asyncio.get_running_loop()
-        runtime.model.configure(self, runtime.context_window_tokens)
         self.prompt = player.instructions() + INSTRUCTIONS
         self.channel: Channel
         self.close: Callable[[], Awaitable[None]] | None = None
@@ -100,16 +98,17 @@ class Session(Agent):
         return specs
 
     def record(self, kind: str, **fields: object) -> None:
-        self.runtime.writer.append(
-            "events.jsonl",
-            {
-                "time": time(),
-                "agent_id": self.player.agent_id,
-                "step": self.step,
-                "kind": kind,
-                **fields,
-            },
-        )
+        with self.runtime.event_lock:
+            self.runtime.writer.append(
+                "events.jsonl",
+                {
+                    "time": time(),
+                    "agent_id": self.player.agent_id,
+                    "step": self.step,
+                    "kind": kind,
+                    **fields,
+                },
+            )
 
     def remaining(self) -> float:
         return max(0.0, self.deadline - monotonic())
@@ -148,31 +147,6 @@ class Session(Agent):
             self._set_abort(None)
             future.cancel()
 
-    def call_model(self) -> dict[str, Any]:
-        return self.bridge(self.request())
-
-    async def request(self) -> dict[str, Any]:
-        if self.ended or self._cancel.is_set() or not self.remaining():
-            raise Cancelled()
-        model = self.runtime.model
-        body = model.body(self._summary_request or self)
-        self.record("request", body=body)
-        delivery = (
-            nullcontext()
-            if self._summary_request
-            else self.chat.delivery(self.player.agent_id, tool_outputs(body))
-        )
-        start = monotonic()
-        with delivery:
-            result = await model.request(body)
-        result["_latency_s"] = monotonic() - start
-        self.record("response", body=result)
-        if meter := current_meter.get():
-            counter = meter.create_counter("gen_ai.client.token.usage")
-            for name in ("input_tokens", "output_tokens"):
-                counter.add((result.get("usage") or {}).get(name, 0), {"type": name})
-        return result
-
     async def handle(self, frame: dict[str, Any]) -> None:
         if self.ended or self._cancel.is_set() or not self.remaining():
             return
@@ -187,6 +161,7 @@ class Session(Agent):
                 answer: dict[str, Any] = {"status": 200, "body": "ok"}
                 if args == ["end"]:
                     self.closing_output = frame.get("closing_output", "")
+                    answer["closing_output"] = self.closing_output
                     self.ended = True
                 elif args == ["--help"]:
                     answer["body"] = self.player.usage
@@ -279,7 +254,7 @@ class Session(Agent):
         snapshot = self.player.observation()
         self.record("start", snapshot=snapshot)
         self.channel, self.close = await connect(
-            sandbox, snapshot, self.runtime.settings.timeout_seconds
+            sandbox, snapshot, self.runtime.model.benchmark.turn_timeout_seconds
         )
         self.items.append(
             self.provider.user([{"type": "input_text", "text": json.dumps(snapshot)}])
@@ -323,7 +298,7 @@ class Session(Agent):
                 "step": self.step,
                 "reason": reason,
                 "deadline": self.deadline,
-                "timeout_seconds": self.runtime.settings.timeout_seconds,
+                "timeout_seconds": self.runtime.model.benchmark.turn_timeout_seconds,
                 "elapsed_seconds": monotonic() - start,
                 "usage": {
                     **{k: self.meta[k] - value for k, value in usage.items()},
@@ -336,8 +311,9 @@ class Session(Agent):
 
 
 class AgentSessions:
-    def __init__(self, runtime: CaseRuntime) -> None:
+    def __init__(self, runtime: CaseRuntime, players: Iterable[Player]) -> None:
         self.runtime = runtime
+        self.players = {a.agent_id: a for a in players}
         self.stack = AsyncExitStack()
         self.sessions: dict[int, Session] = {}
         self.sandboxes: dict[int, Sandbox] = {}
@@ -348,10 +324,8 @@ class AgentSessions:
     async def __aexit__(self, *args: object) -> None:
         await self.stack.aclose()
 
-    async def begin(self, players: Iterable[Player], step: int) -> None:
-        cohort = {agent.agent_id: agent for agent in players}
-        if not cohort:
-            return
+    async def begin(self, step: int) -> None:
+        cohort = self.players
         if not self.sessions:
             # Each synchronous Freehand loop needs a worker, even on a small host.
             self.pool = self.stack.enter_context(ThreadPoolExecutor(max_workers=len(cohort)))
@@ -361,7 +335,7 @@ class AgentSessions:
 
         async def prepare(i: int) -> None:
             if i not in self.sandboxes:
-                sandbox = await new_workspace(self.runtime.settings.sandbox_timeout_seconds)
+                sandbox = await new_workspace(self.runtime.model.benchmark.sandbox_timeout_seconds)
                 self.sandboxes[i] = sandbox
                 self.stack.push_async_callback(terminate, sandbox)
                 self.stack.push_async_callback(self.sessions[i].disconnect)
@@ -370,13 +344,14 @@ class AgentSessions:
         async with asyncio.TaskGroup() as group:
             for i in cohort:
                 group.create_task(prepare(i))
-        deadline = monotonic() + self.runtime.settings.timeout_seconds
+        deadline = monotonic() + self.runtime.model.benchmark.turn_timeout_seconds
         for i in cohort:
             self.sessions[i].deadline = deadline
 
     async def run(self, agent_id: int) -> None:
         session = self.sessions[agent_id]
         try:
-            await session.play(self.pool)
+            with session.player.board.turn(agent_id):
+                await session.play(self.pool)
         finally:
             await session.disconnect()

@@ -277,7 +277,8 @@ _Avoid_: segregation index, satisfaction
 **World Chat**:
 The SwarmChat instance shared by model-controlled agents in one controlled
 world. It includes channels, direct messages, threads and attachments.
-Each agent decides what to read and how to communicate.
+Each agent decides what to read and how to communicate. SwarmChat tracks
+script reads. Model requests show which output reached inference.
 
 **Private Workspace**:
 One model-controlled agent's private Modal sandbox within one world. Its files

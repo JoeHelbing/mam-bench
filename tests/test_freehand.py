@@ -5,8 +5,8 @@ import os
 from unittest.mock import patch
 from urllib.request import Request
 
-import anthropic
 import httpx2 as httpx
+from anthropic import Anthropic
 
 from mam_bench.artifacts import ArtifactWriter
 from mam_bench.config import BenchmarkSettings, FreehandSettings, ModelSelection
@@ -219,14 +219,18 @@ class ProviderTests(SandboxTestCase):
             model="claude-haiku-4-5",
             freehand=FreehandSettings(max_output_tokens=512),
         )
-        with (
-            patch.dict(os.environ, ANTHROPIC_API_KEY="offline"),
-            anthropic.Anthropic(
+
+        # Freehand closes the SDK client after each request, even during concurrent turns.
+        def client(**_: object) -> Anthropic:
+            return Anthropic(
                 api_key="offline",
                 base_url="https://unit.test",
                 http_client=httpx.Client(transport=httpx.MockTransport(respond)),
-            ) as client,
-            patch("anthropic.Anthropic", return_value=client),
+            )
+
+        with (
+            patch.dict(os.environ, ANTHROPIC_API_KEY="offline"),
+            patch("anthropic.Anthropic", side_effect=client),
         ):
             await self.play_one_step(selected)
         with self.assertRaisesRegex(ValueError, "reasoning_effort"):

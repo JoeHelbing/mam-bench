@@ -2,7 +2,9 @@
 
 import json
 import os
+from email.message import Message
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request
 
 import httpx2 as httpx
@@ -35,6 +37,62 @@ class ProviderTests(SandboxTestCase):
             self.assertEqual(failed.exception.kind, "provider_probe")
             self.assertIn("overload", str(failed.exception))
             self.assertEqual(len(sent), 1)
+
+    async def test_openrouter_overload_retries_with_backoff(self) -> None:
+        for delay in (None, "7"):
+            headers = Message()
+            if delay:
+                headers["Retry-After"] = delay
+            error = {
+                "code": 429,
+                "metadata": {
+                    "provider_name": "DeepInfra",
+                    "provider_error_code": "engine_overloaded",
+                    "limit_source": "upstream_provider_shared_pool",
+                },
+            }
+            with (
+                self.subTest(delay=delay),
+                served_model(),
+                HTTPError(
+                    "https://openrouter.ai", 429, "busy", headers, reply({"error": error})
+                ) as busy,
+                patch("freehand.runtime.agent.Agent._sleep") as wait,
+                patch(
+                    "urllib.request.OpenerDirector.open",
+                    side_effect=[
+                        busy,
+                        reply(
+                            {"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]}
+                        ),
+                    ],
+                ) as send,
+            ):
+                model = Model(await resolve_model_setup(selection()))
+                await model.probe(self.root / f"probe-{delay}")
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(
+                    send.call_args_list[0].args[0].data, send.call_args_list[1].args[0].data
+                )
+                wait.assert_called_once()
+                if delay:
+                    wait.assert_called_with(7)
+                else:
+                    self.assertGreater(wait.call_args.args[0], 0)
+
+    async def test_openrouter_other_429_is_not_assumed_to_be_overload(self) -> None:
+        error = {"code": 429, "message": "quota exhausted"}
+        with (
+            served_model(),
+            HTTPError(
+                "https://openrouter.ai", 429, "quota", Message(), reply({"error": error})
+            ) as quota,
+            patch("urllib.request.OpenerDirector.open", side_effect=quota) as send,
+        ):
+            model = Model(await resolve_model_setup(selection()))
+            with self.assertRaisesRegex(ExecutionFailure, "quota exhausted"):
+                await model.probe(self.root / "probe")
+            self.assertEqual(send.call_count, 1)
 
     async def test_openrouter_incomplete_json_retries_and_preserves_budget(self) -> None:
         selected = selection().model_copy(

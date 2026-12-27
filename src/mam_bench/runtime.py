@@ -3,6 +3,8 @@
 import asyncio
 import json
 import os
+import random
+from contextlib import suppress
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -75,7 +77,21 @@ class CaseRuntime(BaseModel):
 
 
 class RouterChat(providers.Chat):
-    """OpenRouter can report a failed choice on an HTTP 200 response."""
+    """Translate OpenRouter errors for Freehand's existing retry policy."""
+
+    def send(self, agent: object, token: str | None, kind: str) -> dict[str, Any]:
+        try:
+            return super().send(agent, token, kind)
+        except providers.HTTPStatusError as exc:
+            if exc.status != 429 or exc.retry_after is not None:
+                raise
+            # OpenRouter's numeric 429 hides the upstream overload from Freehand.
+            # Stagger the cohort without changing the provider or retry limit.
+            with suppress(json.JSONDecodeError):
+                match json.loads(exc.body):
+                    case {"error": {"metadata": {"provider_error_code": "engine_overloaded"}}}:
+                        exc.retry_after = random.randint(12, 23)
+            raise
 
     def from_json(self, data: dict[str, Any]) -> dict[str, Any]:
         choice = providers.check_json_reply(

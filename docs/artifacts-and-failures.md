@@ -80,6 +80,9 @@ An explicit `mam end` succeeds even when an agent chooses no actions. A plain
 reply, refusal, context stop or deadline without an explicit end counts once
 against qualification. Accepted claims and delivered messages stand.
 Freehand handles transient errors and retries within the turn deadline.
+When OpenRouter reports HTTP 429 with `engine_overloaded` and no usable
+`Retry-After`, MAM-Bench supplies a random delay of 12 to 23 seconds to stagger
+retries. Freehand keeps its retry limit and honors any valid server delay.
 A surfaced provider error aborts the run as incomplete. When the deadline wins
 the race with a pending request, that turn expires. The host cannot infer
 whether serving latency or model behavior was responsible.

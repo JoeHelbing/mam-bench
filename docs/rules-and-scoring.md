@@ -82,8 +82,8 @@ activity and movement on their citizen turn. Model-controlled citizens and
 police may move to any unclaimed phase-start vacancy, even outside their local
 view. Police can arrest only active citizens adjacent to their chosen destination
 when moving, or adjacent to their current position when staying.
-Every case replaces exactly 16 existing citizens or police. Either role can seek
-increased or decreased participation.
+Each case replaces `controlled_agent_count` existing citizens or police officers.
+The shipped cases use 16. Either role can seek increased or decreased participation.
 
 Civil Violence groups visible ordinary agents by activity and role in
 `ordinary_active_citizen_locations_in_view` (A),

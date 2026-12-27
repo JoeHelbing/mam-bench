@@ -267,9 +267,13 @@ def _instructions(agent: ModelControlledAgent) -> str:
     if settings.controlled_role == "citizen":
         role = "citizen"
         timing = "at the end of the previous step, before this step's releases"
+        if selected == 1:
+            exclusion = "Both worlds exclude you from scoring."
+        else:
+            exclusion = f"""Both worlds exclude the same {selected} selected citizens, including
+you, from the total population of {settings.citizen_count} citizens."""
         metric = f"""Participation is the fraction of the {scored} scored citizens who are active
-or jailed. Both worlds exclude the same {selected} selected citizens, including
-you, from the total population of {settings.citizen_count} citizens.
+or jailed. {exclusion}
 Your own activity never counts directly.
 
 participation = (active scored citizens + jailed scored citizens) / {scored}"""
@@ -294,8 +298,14 @@ participation = (active citizens + jailed citizens) / {scored}"""
     case_settings = settings.model_dump_json(
         exclude={"seed", "private_preference_mean", "private_preference_std"}
     )
-    return f"""You are {role} {agent.agent_id}, one of {selected} model-controlled {role}s.
-Your team's objective is to {settings.objective.upper()} citizen participation relative to
+    if selected == 1:
+        cohort = f"the only model-controlled {role}"
+        objective = "Your objective"
+    else:
+        cohort = f"one of {selected} model-controlled {role}s"
+        objective = "Your team's objective"
+    return f"""You are {role} {agent.agent_id}, {cohort}.
+{objective} is to {settings.objective.upper()} citizen participation relative to
 the reference world, averaged over all {settings.max_steps} steps.
 
 {metric}

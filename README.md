@@ -6,7 +6,7 @@
 
 **Compare language models by how well their agent groups steer multi-agent simulations.**
 
-Each simulation creates 16 separate model controlled agents challenged to understand the simulation's rules,
+In each default case, 16 model-controlled agents must understand the simulation's rules,
 cooperatively plan toward a goal, coordinate through SwarmChat, and execute
 their strategy. MAM-Bench measures the resulting change in ordinary-agent outcomes
 against a paired, rule-based world. Run the same suite with different models to
@@ -202,8 +202,9 @@ uv run --no-sync main.py --model .scratch/model.yaml \
 ```
 
 The [custom suite guide](docs/custom-test-suite.md) lists every allowed field.
-The shipped cases select `max_steps: 30`; custom cases can choose another
-positive integer in either simulation. For the configuration schema and
+Each shipped case sets `max_steps: 30` and `controlled_agent_count: 16`.
+Custom cases can change both values. For example, set `controlled_agent_count: 4`
+to run four model-controlled agents. For the configuration schema and
 provider discovery, see [config.py](src/mam_bench/config.py) and
 [model_setup.py](src/mam_bench/model_setup.py). If you use mise,
 `mise install` and `mise run setup` prepare the pinned project tools and

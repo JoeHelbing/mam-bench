@@ -18,11 +18,16 @@ def time_mean(trace: tuple[float, ...], horizon: int) -> float:
 def reference_prompt(metric: str, *, increase: bool, steps: int, selected: int, timing: str) -> str:
     """Describe the assigned scoring direction and the two worlds at the same moment."""
     gap = "controlled_t - reference_t" if increase else "reference_t - controlled_t"
+    if selected == 1:
+        control = """In the reference world, the selected agent follows
+the ordinary policy. In the controlled world, you choose that agent's actions."""
+    else:
+        control = f"""In the reference world, the {selected}
+selected agents follow the ordinary policy. In the controlled world,
+your team chooses their actions."""
     return f"""Score
 
-Both worlds start with the same board. In the reference world, the {selected}
-selected agents follow the ordinary policy. In the controlled world,
-your team chooses their actions.
+Both worlds start with the same board. {control}
 
 Score = 100 * mean over t = 1..{steps} of ({gap}).
 Each term uses {metric} at the end of step t. A favorable difference

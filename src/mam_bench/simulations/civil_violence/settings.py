@@ -23,7 +23,7 @@ class CivilViolenceSettings(BaseModel):
     max_jail_term: int = Field(strict=True, ge=1)
     seed: int = Field(strict=True, ge=0)
     max_steps: int = Field(strict=True, ge=1)
-    controlled_agent_count: Literal[16]
+    controlled_agent_count: int = Field(strict=True, ge=1)
 
     @property
     def citizen_count(self) -> int:
@@ -41,7 +41,9 @@ class CivilViolenceSettings(BaseModel):
             raise ValueError("rounded populations exceed board capacity")
         population = self.citizen_count if self.controlled_role == "citizen" else self.police_count
         if population < self.controlled_agent_count:
-            raise ValueError("selected role must contain at least 16 agents")
+            raise ValueError(
+                f"controlled_agent_count exceeds {self.controlled_role} population ({population})"
+            )
         excluded = self.controlled_agent_count if self.controlled_role == "citizen" else 0
         if self.citizen_count <= excluded:
             raise ValueError("at least one ordinary scored citizen must remain")

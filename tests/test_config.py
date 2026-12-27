@@ -95,7 +95,12 @@ class ConfigurationTests(unittest.TestCase):
     def test_population_and_role_constraints(self) -> None:
         for updates in (
             {"controlled_role": "police"},
-            {"controlled_agent_count": 2},
+            {"controlled_role": "police", "police_density": 0.0625, "controlled_agent_count": 5},
+            {"controlled_agent_count": 0},
+            {"controlled_agent_count": -1},
+            {"controlled_agent_count": True},
+            {"controlled_agent_count": "4"},
+            {"controlled_agent_count": 2.5},
             {"citizen_density": 0.25},
             {"citizen_density": 0.8, "police_density": 0.3},
             {"private_preference_std": -1},
@@ -130,7 +135,7 @@ class ConfigurationTests(unittest.TestCase):
             suite = root / "suite.yaml"
             model.write_text(yaml.safe_dump(selection().model_dump()))
             cases = [
-                civil(max_steps=7).model_dump(),
+                civil(max_steps=7, controlled_agent_count=3).model_dump(),
                 schelling(seed=19).model_dump(),
                 civil().model_dump(),
             ]

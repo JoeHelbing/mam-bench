@@ -18,6 +18,20 @@ from support import SandboxTestCase, civil, records
 
 
 class CivilViolenceTests(SandboxTestCase):
+    async def test_solo_agent_has_no_teammates_in_the_prompt(self) -> None:
+        for role in ("citizen", "police"):
+            with self.subTest(role=role):
+                settings = civil(
+                    controlled_role=role, controlled_agent_count=1, police_density=0.25, max_steps=1
+                )
+                runtime = await self.runtime(path=self.root / role)
+                await CivilViolenceSim(settings).evaluate(runtime)
+                events = records(runtime.writer.directory / "events.jsonl")
+                (request,) = [e["body"] for e in events if e["kind"] == "request"]
+                prompt = request["messages"][0]["content"]
+                self.assertIn("only model-controlled", prompt)
+                self.assertNotIn("team", prompt)
+
     async def test_all_roles_share_vision_radius(self) -> None:
         for role in ("citizen", "police"):
             with self.subTest(role=role):
@@ -154,8 +168,10 @@ class CivilViolenceTests(SandboxTestCase):
         for role in ("citizen", "police"):
             for goal in ("increase", "decrease"):
                 with self.subTest(role=role, goal=goal), tempfile.TemporaryDirectory() as directory:
+                    count = 16 if goal == "increase" else 4
                     settings = civil(
                         controlled_role=role,
+                        controlled_agent_count=count,
                         max_steps=1,
                         objective=goal,
                         police_density=0.25 if role == "police" else 0,
@@ -165,12 +181,12 @@ class CivilViolenceTests(SandboxTestCase):
                     ordinary = records(resources.writer.directory / "ordinary.jsonl")
                     controlled = records(resources.writer.directory / "controlled.jsonl")
                     self.assertEqual(ordinary[0], controlled[0])
-                    self.assertEqual(len(result.controlled_agent_ids), 16)
+                    self.assertEqual(len(result.controlled_agent_ids), count)
                     # The fixture has 48 citizens; police control excludes no citizens.
                     selected = {
                         e["agent_id"] for e in records(resources.writer.directory / "turns.jsonl")
                     }
-                    self.assertEqual(len(selected), 16)
+                    self.assertEqual(len(selected), count)
                     self.assertEqual(set(result.controlled_agent_ids), selected)
                     pool = set(range(48)) if role == "citizen" else set(range(48, 64))
                     self.assertTrue(selected <= pool)

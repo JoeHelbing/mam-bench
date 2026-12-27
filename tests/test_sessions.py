@@ -328,7 +328,7 @@ class SessionsTests(SandboxTestCase):
             with self.subTest(role=role):
                 runtime = self.runtime(
                     "swarmchat send general hello; mam end",
-                    "cat observation.json; echo; "
+                    "swarmchat notifications; cat observation.json; echo; "
                     "python -c 'import json, observe; print(json.dumps(observe.observe()))'; "
                     "mam observe",
                     "mam end",
@@ -355,10 +355,9 @@ class SessionsTests(SandboxTestCase):
                     self.assertIn(
                         json.dumps(view), [m["content"] for m in messages if m["role"] == "user"]
                     )
-                    self.assertEqual(
-                        view["message_board"],
-                        {"unread_count_at_turn_start": len(result.controlled_agent_ids) - 1},
-                    )
+                    self.assertNotIn("message_board", view)
+                    self.assertIn("swarmchat notifications", prompt)
+                    self.assertNotIn("unread_count_at_turn_start", prompt)
                     self.assertFalse(
                         {
                             "legal_destinations",
@@ -368,6 +367,7 @@ class SessionsTests(SandboxTestCase):
                         & view.keys()
                     )
                     output = next(e["output"] for e in own if e["kind"] == "result")
+                    self.assertIn(f"{len(result.controlled_agent_ids) - 1} unread.", output)
                     self.assertEqual(
                         [json.loads(line) for line in output.splitlines() if line.startswith("{")],
                         [view] * 3,

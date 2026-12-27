@@ -67,8 +67,7 @@ For standard SwarmChat CLI reads and waits, the host delays read receipts
 until the corresponding Bash output reaches a successful model request.
 A complete displayed post includes any attachment details. Seeing a post
 does not establish that the agent opened the file. Redirected, truncated
-or reformatted output can leave a post unread. The turn-start unread
-count stays fixed even if the next request confirms a previous turn's read.
+or reformatted output can leave a post unread.
 
 `turns.jsonl` gives the shared monotonic deadline, elapsed seconds, reason
 and per-turn usage. Check `cost_known` before interpreting a cost estimate.

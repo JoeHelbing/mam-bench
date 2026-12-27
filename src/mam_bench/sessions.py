@@ -38,8 +38,6 @@ mam --help lists your commands. mam move ROW COL commits one move.
 A rejection leaves that choice open.
 Accepted actions refresh your view in the file and Python helper.
 Only you see your new position until settlement. You can continue working.
-message_board.unread_count_at_turn_start counts unread posts from others
-across your chats when the turn opened. It stays fixed during this turn.
 mam time reports seconds remaining in this shared turn. Run mam end to finish
 only this step. Each new step gives you a fresh turn.
 Ending or running out of time closes all commands and chat, including background
@@ -47,6 +45,7 @@ requests. Accepted choices stand. Missing choices mean stay, unchanged activity
 and no arrest. A text-only response forfeits the rest of the turn.
 Use swarmchat --help for channels, DMs, threads, search and files. Everyone
 starts in #general. Accounts are simulation IDs. Messages never wake you.
+Use swarmchat notifications to check for unread messages and mentions.
 Use swarmchat read in a separate Bash call before mam end to see messages
 and respond this step. Output before mam end is available on the next step.
 You may edit prior history in transcript.json (items); the host retains a record.
@@ -87,7 +86,6 @@ class Session(Agent):
         self.outputs: asyncio.Queue[str] = asyncio.Queue()
         self.deadline = 0.0
         self.step = 0
-        self.unread_at_start = 0
         self.ended = False
         self.closing_output = ""
         self.failure: Exception | None = None
@@ -175,12 +173,6 @@ class Session(Agent):
                 counter.add((result.get("usage") or {}).get(name, 0), {"type": name})
         return result
 
-    def observation(self) -> dict[str, object]:
-        return {
-            **self.player.observation(),
-            "message_board": {"unread_count_at_turn_start": self.unread_at_start},
-        }
-
     async def handle(self, frame: dict[str, Any]) -> None:
         if self.ended or self._cancel.is_set() or not self.remaining():
             return
@@ -203,7 +195,7 @@ class Session(Agent):
                 else:
                     if args != ["observe"]:
                         self.player.command(args)
-                    answer["snapshot"] = self.observation()
+                    answer["snapshot"] = self.player.observation()
                     if args == ["observe"]:
                         answer["body"] = json.dumps(answer["snapshot"])
             except ValueError as exc:
@@ -284,8 +276,7 @@ class Session(Agent):
         self.ended = False
         self.closing_output = ""
         self.reset_cancel()
-        self.unread_at_start = self.chat.unread(self.player.agent_id)
-        snapshot = self.observation()
+        snapshot = self.player.observation()
         self.record("start", snapshot=snapshot)
         self.channel, self.close = await connect(
             sandbox, snapshot, self.runtime.settings.timeout_seconds

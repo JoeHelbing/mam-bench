@@ -50,9 +50,8 @@ other model agents with their symbol and ID (for example, `B#170`).
 Only `other_model_controlled_agents_in_view` includes other agents' IDs.
 `empty_locations_in_view` lists visible vacancies. A listed cell can be
 claimed during the turn, and an unseen vacancy can still be a valid move.
-`message_board.unread_count_at_turn_start` counts unread posts from other
-agents across the observer's SwarmChat conversations when the turn opens.
-It stays fixed until the next turn, even if the agent reads or receives posts.
+Agents can check unread messages and mentions with `swarmchat notifications`
+and read messages with `swarmchat read`.
 Observation metrics round to three decimal places. Scores and saved
 trajectories retain full precision.
 

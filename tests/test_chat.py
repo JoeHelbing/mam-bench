@@ -42,12 +42,12 @@ class ChatTests(unittest.IsolatedAsyncioTestCase):
             if failed:
                 with self.assertRaises(TimeoutError), chat.delivery(2, [output]):
                     raise TimeoutError
-                self.assertEqual(chat.unread(2), 1)
+                self.assertEqual((await call(2, "notifications", all=True))["unread"], 1)
             else:
                 await call(1, "edit", id=post["id"], text="revised")
                 with chat.delivery(2, [output]):
-                    self.assertEqual(chat.unread(2), 1)
-                self.assertEqual(chat.unread(2), 0)
+                    self.assertEqual((await call(2, "notifications", all=True))["unread"], 1)
+                self.assertEqual((await call(2, "notifications", all=True))["unread"], 0)
 
     async def test_private_channel_thread_edit_and_binary_download(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())

@@ -124,10 +124,6 @@ class WorldChat:
         except ValueError, KeyError, IndexError, AttributeError, TypeError, OverflowError:
             return {"status": 400, "body": '{"error":"Invalid request"}'}
 
-    def unread(self, identity: int) -> int:
-        me = str(identity)
-        return sum(self.store.unread(me, chat) for chat in self.store.my_chats(me))
-
 
 def _visible(post: dict, output: str) -> bool:
     # Match the CLI's actual rendering, ignoring the guest's local time zone.
